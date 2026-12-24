@@ -9,13 +9,13 @@
 //! it directly.
 
 use super::context::{BasicContext, Context};
+use super::scroll::{draw_vertical_scrollbar, scroll_vertically};
 use super::{Element, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, MouseButton, MouseButtonKind};
-use std::any::Any;
 use std::collections::HashSet;
 use std::sync::RwLock;
 
@@ -294,30 +294,6 @@ impl TreeView {
         }
     }
 
-    fn draw_scrollbar(&self, ctx: &Context) {
-        let total_height = self.total_content_height();
-        let visible_height = ctx.bounds.height();
-        if total_height <= visible_height {
-            return;
-        }
-
-        let theme = get_theme();
-        let scroll = *self.scroll_offset.read().unwrap();
-        let scrollbar_height = (visible_height / total_height * visible_height).max(20.0);
-        let scrollbar_y =
-            scroll / (total_height - visible_height) * (visible_height - scrollbar_height);
-
-        let rect = Rect::new(
-            ctx.bounds.right - 8.0,
-            ctx.bounds.top + scrollbar_y,
-            ctx.bounds.right - 2.0,
-            ctx.bounds.top + scrollbar_y + scrollbar_height,
-        );
-        let mut canvas = ctx.canvas.borrow_mut();
-        canvas.fill_style(theme.scrollbar_color);
-        canvas.fill_round_rect(rect, 3.0);
-    }
-
     /// Toggles expansion for the branch node at `path`.
     fn toggle(&self, path: &[usize]) {
         let mut expanded = self.expanded.write().unwrap();
@@ -363,26 +339,11 @@ impl Element for TreeView {
         self.draw_rows(ctx);
         ctx.canvas.borrow_mut().restore();
 
-        self.draw_scrollbar(ctx);
+        let scroll = *self.scroll_offset.read().unwrap();
+        draw_vertical_scrollbar(ctx, scroll, self.total_content_height());
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!();
 
     fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
         if !self.enabled || btn.button != MouseButtonKind::Left || !btn.down {
@@ -426,13 +387,8 @@ impl Element for TreeView {
             return false;
         }
         let total_height = self.total_content_height();
-        let visible_height = ctx.bounds.height();
-        if total_height <= visible_height {
-            return false;
-        }
         let mut scroll = self.scroll_offset.write().unwrap();
-        *scroll = (*scroll - dir.y * 20.0).clamp(0.0, total_height - visible_height);
-        true
+        scroll_vertically(ctx, &mut scroll, total_height, dir)
     }
 
     fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
@@ -448,22 +404,6 @@ impl Element for TreeView {
             }
         }
         true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

@@ -1,43 +1,73 @@
 //! Grid layout element.
 
-use super::composite::{Composite, CompositeBase, Storage};
+use super::composite::{container, Children, CompositeBase, Storage};
 use super::context::{BasicContext, Context};
 use super::{Element, ElementPtr, ViewLimits, ViewStretch, FULL_EXTENT};
 use crate::support::point::Point;
 use crate::support::rect::Rect;
-use std::any::Any;
-use std::sync::RwLock;
 
 /// A grid layout element that arranges children in rows and columns.
 pub struct Grid {
-    inner: Composite,
+    children: Children,
     columns: usize,
-    row_heights: RwLock<Vec<f32>>,
-    col_widths: RwLock<Vec<f32>>,
     h_gap: f32,
     v_gap: f32,
+}
+
+/// The requirements of one row or column of a grid.
+#[derive(Debug, Clone, Copy, Default)]
+struct Track {
+    min: f32,
+    max: f32,
+    stretch: f32,
+}
+
+impl Track {
+    fn include(&mut self, min: f32, max: f32, stretch: f32) {
+        self.min = self.min.max(min);
+        self.max = self.max.max(max);
+        self.stretch = self.stretch.max(stretch);
+    }
+}
+
+/// Returns the space that `count` tracks have between them.
+fn total_gap(count: usize, gap: f32) -> f32 {
+    gap * count.saturating_sub(1) as f32
+}
+
+/// Returns the start and the end of each track within `available`.
+fn place_tracks(tracks: &[Track], gap: f32, available: f32) -> Vec<(f32, f32)> {
+    let total_min = tracks.iter().map(|t| t.min).sum::<f32>() + total_gap(tracks.len(), gap);
+    let total_stretch: f32 = tracks.iter().map(|t| t.stretch).sum();
+    let share = if total_stretch > 0.0 {
+        (available - total_min).max(0.0) / total_stretch
+    } else {
+        0.0
+    };
+
+    let mut start = 0.0;
+    tracks
+        .iter()
+        .map(|track| {
+            let end = start + track.min + share * track.stretch;
+            let placed = (start, end);
+            start = end + gap;
+            placed
+        })
+        .collect()
 }
 
 impl Grid {
     /// Creates a new grid with the specified number of columns.
     pub fn new(columns: usize) -> Self {
-        Self {
-            inner: Composite::new(),
-            columns: columns.max(1),
-            row_heights: RwLock::new(Vec::new()),
-            col_widths: RwLock::new(Vec::new()),
-            h_gap: 4.0,
-            v_gap: 4.0,
-        }
+        Self::from_vec(columns, Vec::new())
     }
 
     /// Creates a grid from a vector of elements.
     pub fn from_vec(columns: usize, children: Vec<ElementPtr>) -> Self {
         Self {
-            inner: Composite::from_vec(children),
+            children: Children::new(children, false),
             columns: columns.max(1),
-            row_heights: RwLock::new(Vec::new()),
-            col_widths: RwLock::new(Vec::new()),
             h_gap: 4.0,
             v_gap: 4.0,
         }
@@ -64,75 +94,44 @@ impl Grid {
 
     /// Adds an element.
     pub fn push(&mut self, element: ElementPtr) {
-        self.inner.push(element);
+        self.children.composite_mut().push(element);
     }
 
-    /// Returns the number of rows.
-    fn row_count(&self) -> usize {
-        let count = self.inner.len();
-        count.div_ceil(self.columns)
+    /// Returns the requirements of the columns and of the rows.
+    fn tracks(&self, ctx: &BasicContext) -> (Vec<Track>, Vec<Track>) {
+        let children = self.children.elements();
+        let mut columns = vec![Track::default(); self.columns];
+        let mut rows = vec![Track::default(); children.len().div_ceil(self.columns)];
+        for (i, child) in children.iter().enumerate() {
+            let limits = child.limits(ctx);
+            let stretch = child.stretch();
+            columns[i % self.columns].include(limits.min.x, limits.max.x, stretch.x);
+            rows[i / self.columns].include(limits.min.y, limits.max.y, stretch.y);
+        }
+        (columns, rows)
     }
 
-    fn compute_layout(&self, ctx: &BasicContext, bounds: &Rect) {
-        let count = self.inner.len();
-        if count == 0 {
-            return;
-        }
-
-        let rows = self.row_count();
-
-        // Calculate minimum sizes for each row and column
-        let mut col_min_widths = vec![0.0f32; self.columns];
-        let mut col_stretches = vec![0.0f32; self.columns];
-        let mut row_min_heights = vec![0.0f32; rows];
-        let mut row_stretches = vec![0.0f32; rows];
-
-        for i in 0..count {
-            let row = i / self.columns;
-            let col = i % self.columns;
-
-            if let Some(child) = self.inner.at(i) {
-                let limits = child.limits(ctx);
-                let stretch = child.stretch();
-
-                col_min_widths[col] = col_min_widths[col].max(limits.min.x);
-                col_stretches[col] = col_stretches[col].max(stretch.x);
-                row_min_heights[row] = row_min_heights[row].max(limits.min.y);
-                row_stretches[row] = row_stretches[row].max(stretch.y);
-            }
-        }
-
-        // Calculate total minimum sizes
-        let total_min_width: f32 =
-            col_min_widths.iter().sum::<f32>() + self.h_gap * (self.columns - 1) as f32;
-        let total_min_height: f32 =
-            row_min_heights.iter().sum::<f32>() + self.v_gap * (rows - 1) as f32;
-
-        // Calculate extra space
-        let extra_width = (bounds.width() - total_min_width).max(0.0);
-        let extra_height = (bounds.height() - total_min_height).max(0.0);
-
-        let total_col_stretch: f32 = col_stretches.iter().sum();
-        let total_row_stretch: f32 = row_stretches.iter().sum();
-
-        // Distribute extra space
-        let mut col_widths = col_min_widths.clone();
-        let mut row_heights = row_min_heights.clone();
-
-        if total_col_stretch > 0.0 {
-            for (i, stretch) in col_stretches.iter().enumerate() {
-                col_widths[i] += extra_width * (stretch / total_col_stretch);
-            }
-        }
-
-        if total_row_stretch > 0.0 {
-            for (i, stretch) in row_stretches.iter().enumerate() {
-                row_heights[i] += extra_height * (stretch / total_row_stretch);
-            }
-        }
-
-        *self.col_widths.write().unwrap() = col_widths;
-        *self.row_heights.write().unwrap() = row_heights;
+    /// Returns the bounds of all children.
+    ///
+    /// Not cached, for the same reason as those of a
+    /// [`Tile`](super::tile::Tile): neither a resize of the grid nor a change
+    /// of a child's limits would reach the cache.
+    fn child_bounds(&self, ctx: &Context) -> Vec<Rect> {
+        let (columns, rows) = self.tracks(&BasicContext::new(ctx.view, ctx.canvas));
+        let columns = place_tracks(&columns, self.h_gap, ctx.bounds.width());
+        let rows = place_tracks(&rows, self.v_gap, ctx.bounds.height());
+        (0..self.children.elements().len())
+            .map(|i| {
+                let (left, right) = columns[i % self.columns];
+                let (top, bottom) = rows[i / self.columns];
+                Rect {
+                    left: ctx.bounds.left + left,
+                    top: ctx.bounds.top + top,
+                    right: ctx.bounds.left + right,
+                    bottom: ctx.bounds.top + bottom,
+                }
+            })
+            .collect()
     }
 }
 
@@ -142,215 +141,49 @@ impl Default for Grid {
     }
 }
 
-impl Storage for Grid {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn at(&self, index: usize) -> Option<&dyn Element> {
-        self.inner.at(index)
-    }
-
-    fn at_mut(&mut self, index: usize) -> Option<&mut dyn Element> {
-        self.inner.at_mut(index)
-    }
-}
-
 impl CompositeBase for Grid {
     fn bounds_of(&self, ctx: &Context, index: usize) -> Rect {
-        let count = self.inner.len();
-        if index >= count {
-            return Rect::zero();
-        }
-
-        // Ensure layout is computed
-        {
-            let col_widths = self.col_widths.read().unwrap();
-            if col_widths.is_empty() || col_widths.len() != self.columns {
-                drop(col_widths);
-                let basic_ctx = BasicContext::new(ctx.view, ctx.canvas);
-                self.compute_layout(&basic_ctx, &ctx.bounds);
-            }
-        }
-
-        let col_widths = self.col_widths.read().unwrap();
-        let row_heights = self.row_heights.read().unwrap();
-
-        let row = index / self.columns;
-        let col = index % self.columns;
-
-        let mut x = ctx.bounds.left;
-        for i in 0..col {
-            x += col_widths.get(i).copied().unwrap_or(0.0) + self.h_gap;
-        }
-
-        let mut y = ctx.bounds.top;
-        for i in 0..row {
-            y += row_heights.get(i).copied().unwrap_or(0.0) + self.v_gap;
-        }
-
-        let width = col_widths.get(col).copied().unwrap_or(0.0);
-        let height = row_heights.get(row).copied().unwrap_or(0.0);
-
-        Rect::new(x, y, x + width, y + height)
+        self.child_bounds(ctx)
+            .get(index)
+            .copied()
+            .unwrap_or(Rect::zero())
     }
 }
 
-impl Element for Grid {
-    fn limits(&self, ctx: &BasicContext) -> ViewLimits {
-        let count = self.inner.len();
-        if count == 0 {
-            return ViewLimits::fixed(0.0, 0.0);
-        }
+container! {
+    impl[] for Grid {
+        fn limits(&self, ctx: &BasicContext) -> ViewLimits {
+            if self.children.elements().is_empty() {
+                return ViewLimits::fixed(0.0, 0.0);
+            }
 
-        let rows = self.row_count();
-
-        let mut col_min_widths = vec![0.0f32; self.columns];
-        let mut col_max_widths = vec![0.0f32; self.columns];
-        let mut row_min_heights = vec![0.0f32; rows];
-        let mut row_max_heights = vec![0.0f32; rows];
-
-        for i in 0..count {
-            let row = i / self.columns;
-            let col = i % self.columns;
-
-            if let Some(child) = self.inner.at(i) {
-                let limits = child.limits(ctx);
-                col_min_widths[col] = col_min_widths[col].max(limits.min.x);
-                col_max_widths[col] = col_max_widths[col].max(limits.max.x);
-                row_min_heights[row] = row_min_heights[row].max(limits.min.y);
-                row_max_heights[row] = row_max_heights[row].max(limits.max.y);
+            let (columns, rows) = self.tracks(ctx);
+            let gap = Point::new(
+                total_gap(columns.len(), self.h_gap),
+                total_gap(rows.len(), self.v_gap),
+            );
+            ViewLimits {
+                min: Point::new(
+                    columns.iter().map(|t| t.min).sum::<f32>() + gap.x,
+                    rows.iter().map(|t| t.min).sum::<f32>() + gap.y,
+                ),
+                max: Point::new(
+                    (columns.iter().map(|t| t.max).sum::<f32>() + gap.x).min(FULL_EXTENT),
+                    (rows.iter().map(|t| t.max).sum::<f32>() + gap.y).min(FULL_EXTENT),
+                ),
             }
         }
 
-        let total_min_width: f32 = col_min_widths.iter().sum::<f32>()
-            + self.h_gap * (self.columns.saturating_sub(1)) as f32;
-        let total_max_width: f32 = col_max_widths.iter().sum::<f32>()
-            + self.h_gap * (self.columns.saturating_sub(1)) as f32;
-        let total_min_height: f32 =
-            row_min_heights.iter().sum::<f32>() + self.v_gap * rows.saturating_sub(1) as f32;
-        let total_max_height: f32 =
-            row_max_heights.iter().sum::<f32>() + self.v_gap * rows.saturating_sub(1) as f32;
-
-        ViewLimits {
-            min: Point::new(total_min_width, total_min_height),
-            max: Point::new(
-                total_max_width.min(FULL_EXTENT),
-                total_max_height.min(FULL_EXTENT),
-            ),
-        }
-    }
-
-    fn stretch(&self) -> ViewStretch {
-        // Grid stretches if any child stretches
-        let mut x_stretch = 0.0f32;
-        let mut y_stretch = 0.0f32;
-
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let stretch = child.stretch();
-                x_stretch = x_stretch.max(stretch.x);
-                y_stretch = y_stretch.max(stretch.y);
+        fn stretch(&self) -> ViewStretch {
+            // Grid stretches if any child stretches
+            let mut stretch = ViewStretch::new(0.0, 0.0);
+            for child in self.children.elements() {
+                let child_stretch = child.stretch();
+                stretch.x = stretch.x.max(child_stretch.x);
+                stretch.y = stretch.y.max(child_stretch.y);
             }
+            stretch
         }
-
-        ViewStretch::new(x_stretch, y_stretch)
-    }
-
-    fn draw(&self, ctx: &Context) {
-        // Ensure layout is computed
-        {
-            let col_widths = self.col_widths.read().unwrap();
-            if col_widths.is_empty() {
-                drop(col_widths);
-                let basic_ctx = BasicContext::new(ctx.view, ctx.canvas);
-                self.compute_layout(&basic_ctx, &ctx.bounds);
-            }
-        }
-
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let bounds = self.bounds_of(ctx, i);
-                if crate::support::rect::intersects(&bounds, &ctx.bounds) {
-                    let child_ctx = ctx.with_bounds(bounds);
-                    child.draw(&child_ctx);
-                }
-            }
-        }
-    }
-
-    // Not a second pass embedded in `draw` -- see `tile::VTile::draw_overlay`'s
-    // doc comment for why (same bug, same fix, applies identically here).
-    // Safe to rely on `col_widths` already being populated here: the root
-    // render call always runs `draw()` (which computes it) before
-    // `draw_overlay()` (see `host::macos::render` etc.).
-    fn draw_overlay(&self, ctx: &Context) {
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let bounds = self.bounds_of(ctx, i);
-                let child_ctx = ctx.with_bounds(bounds);
-                child.draw_overlay(&child_ctx);
-            }
-        }
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        if !ctx.bounds.contains(p) {
-            return None;
-        }
-
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if bounds.contains(p) {
-                if let Some(child) = self.inner.at(i) {
-                    let child_ctx = ctx.with_bounds(bounds);
-                    if let Some(hit) = child.hit_test(&child_ctx, p, leaf, control) {
-                        return Some(hit);
-                    }
-                }
-            }
-        }
-
-        if leaf {
-            None
-        } else {
-            Some(self)
-        }
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: crate::view::MouseButton) -> bool {
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if bounds.contains(btn.pos) {
-                if let Some(child) = self.inner.at(i) {
-                    let child_ctx = ctx.with_bounds(bounds);
-                    if child.handle_click(&child_ctx, btn) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn wants_control(&self) -> bool {
-        self.inner.wants_control()
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.inner.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.inner.enable(state);
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -369,4 +202,99 @@ macro_rules! grid {
         )*
         g
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::share;
+    use crate::support::canvas::Canvas;
+    use crate::support::point::Extent;
+    use crate::view::{MouseButton, MouseButtonKind, TextInfo, View};
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    /// Counts the drags and the characters it gets.
+    #[derive(Clone, Default)]
+    struct Counter {
+        drags: Arc<AtomicU32>,
+        texts: Arc<AtomicU32>,
+    }
+
+    impl Element for Counter {
+        fn limits(&self, _ctx: &BasicContext) -> ViewLimits {
+            ViewLimits::min_size(10.0, 10.0)
+        }
+
+        fn hit_test(
+            &self,
+            ctx: &Context,
+            p: Point,
+            _leaf: bool,
+            _control: bool,
+        ) -> Option<&dyn Element> {
+            ctx.bounds.contains(p).then_some(self as &dyn Element)
+        }
+
+        fn handle_click(&self, _ctx: &Context, _btn: MouseButton) -> bool {
+            true
+        }
+
+        fn handle_drag(&self, _ctx: &Context, _btn: MouseButton) {
+            self.drags.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn handle_text(&self, _ctx: &Context, _info: TextInfo) -> bool {
+            self.texts.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn layout_follows_the_size_of_the_grid() {
+        let children = (0..4).map(|_| share(Counter::default())).collect();
+        let grid = Grid::from_vec(2, children).gap(10.0);
+        let view = View::new(Extent::new(400.0, 400.0));
+        let canvas = RefCell::new(Canvas::new(400, 400).unwrap());
+
+        let ctx = Context::new(&view, &canvas, Rect::new(0.0, 0.0, 110.0, 50.0));
+        assert_eq!(grid.bounds_of(&ctx, 3), Rect::new(60.0, 30.0, 110.0, 50.0));
+        let ctx = Context::new(&view, &canvas, Rect::new(0.0, 0.0, 210.0, 90.0));
+        assert_eq!(grid.bounds_of(&ctx, 3), Rect::new(110.0, 50.0, 210.0, 90.0));
+        assert_eq!(grid.bounds_of(&ctx, 4), Rect::zero());
+    }
+
+    #[test]
+    fn drags_and_text_reach_the_children() {
+        let (first, second) = (Counter::default(), Counter::default());
+        let grid = Grid::from_vec(2, vec![share(first.clone()), share(second.clone())]);
+        let view = View::new(Extent::new(100.0, 100.0));
+        let canvas = RefCell::new(Canvas::new(100, 100).unwrap());
+        let ctx = Context::new(&view, &canvas, Rect::new(0.0, 0.0, 100.0, 100.0));
+
+        let mut btn = MouseButton::new(true, MouseButtonKind::Left, Point::new(90.0, 50.0));
+        assert!(grid.handle_click(&ctx, btn));
+        // The drag stays with the second child, though the pointer leaves it.
+        btn.pos = Point::new(5.0, 50.0);
+        grid.handle_drag(&ctx, btn);
+        assert_eq!(first.drags.load(Ordering::Relaxed), 0);
+        assert_eq!(second.drags.load(Ordering::Relaxed), 1);
+
+        let info = TextInfo {
+            codepoint: 'a',
+            modifiers: 0,
+        };
+        assert!(grid.handle_text(&ctx, info));
+        assert_eq!(first.texts.load(Ordering::Relaxed), 1);
+    }
 }

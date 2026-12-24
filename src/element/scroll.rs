@@ -622,3 +622,42 @@ pub fn vscroll_view() -> ScrollView {
 pub fn hscroll_view() -> ScrollView {
     ScrollView::new().v_scrollbar(ScrollbarVisibility::Never)
 }
+
+/// Draws the scrollbar of an element that shows a part of content with the
+/// height `total_height`, starting at `scroll`. Draws nothing if all of the
+/// content fits.
+pub(super) fn draw_vertical_scrollbar(ctx: &Context, scroll: f32, total_height: f32) {
+    let visible_height = ctx.bounds.height();
+    if total_height <= visible_height {
+        return;
+    }
+
+    let height = (visible_height / total_height * visible_height).max(20.0);
+    let top = ctx.bounds.top + scroll / (total_height - visible_height) * (visible_height - height);
+    let rect = Rect::new(
+        ctx.bounds.right - 8.0,
+        top,
+        ctx.bounds.right - 2.0,
+        top + height,
+    );
+
+    let mut canvas = ctx.canvas.borrow_mut();
+    canvas.fill_style(get_theme().scrollbar_color);
+    canvas.fill_round_rect(rect, 3.0);
+}
+
+/// Changes `scroll` as a scroll event asks for, within the content. Returns
+/// false if all of the content fits.
+pub(super) fn scroll_vertically(
+    ctx: &Context,
+    scroll: &mut f32,
+    total_height: f32,
+    dir: Point,
+) -> bool {
+    let limit = total_height - ctx.bounds.height();
+    if limit <= 0.0 {
+        return false;
+    }
+    *scroll = (*scroll - dir.y * 20.0).clamp(0.0, limit);
+    true
+}

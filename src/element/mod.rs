@@ -26,6 +26,54 @@
 //! - [`tooltip`]: Tooltip element
 //! - [`progress`]: Progress bar element
 
+/// Implements the methods of [`Element`] that are the same for all controls
+/// that have a field `enabled`, and that take the mouse anywhere within their
+/// bounds.
+///
+/// `enabled_control!(disabled => normal)` is for controls that also have a
+/// field `state`, which has to be `disabled` as long as they are not enabled.
+macro_rules! enabled_control {
+    ($($disabled:path => $normal:path)?) => {
+        fn hit_test(
+            &self,
+            ctx: &$crate::element::context::Context,
+            p: $crate::support::point::Point,
+            _leaf: bool,
+            _control: bool,
+        ) -> Option<&dyn Element> {
+            (self.enabled && ctx.bounds.contains(p)).then_some(self as &dyn Element)
+        }
+
+        fn wants_control(&self) -> bool {
+            self.enabled
+        }
+
+        fn enable(&mut self, state: bool) {
+            self.enabled = state;
+            $(
+                let mut control_state = self.state.write().unwrap();
+                if !state {
+                    *control_state = $disabled;
+                } else if *control_state == $disabled {
+                    *control_state = $normal;
+                }
+            )?
+        }
+
+        fn is_enabled(&self) -> bool {
+            self.enabled
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    };
+}
+
 pub mod align;
 pub mod button;
 pub mod chat_history;

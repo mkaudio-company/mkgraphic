@@ -10,7 +10,6 @@
 //! incremental `Tree::edit`), and Rust highlighting only. All three are
 //! straightforward to extend later without changing the element's shape.
 
-use std::any::Any;
 use std::sync::RwLock;
 
 use streaming_iterator::StreamingIterator;
@@ -20,6 +19,7 @@ use super::{Element, FocusRequest, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
+use crate::support::text::byte_index;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, KeyCode, KeyInfo, MouseButton, MouseButtonKind, TextInfo};
 
@@ -685,7 +685,7 @@ impl CodeEditor {
 
         if s == "\n" {
             let line = lines[cursor.line].clone();
-            let byte = char_to_byte(&line, cursor.column);
+            let byte = byte_index(&line, cursor.column);
             let (before, after) = line.split_at(byte);
             lines[cursor.line] = before.to_string();
             lines.insert(cursor.line + 1, after.to_string());
@@ -693,7 +693,7 @@ impl CodeEditor {
             cursor.column = 0;
         } else {
             let line = &mut lines[cursor.line];
-            let byte = char_to_byte(line, cursor.column);
+            let byte = byte_index(line, cursor.column);
             line.insert_str(byte, s);
             cursor.column += s.chars().count();
         }
@@ -719,8 +719,8 @@ impl CodeEditor {
         } else if cursor.column > 0 {
             self.push_undo_snapshot_locked(&lines);
             let line = &mut lines[cursor.line];
-            let start = char_to_byte(line, cursor.column - 1);
-            let end = char_to_byte(line, cursor.column);
+            let start = byte_index(line, cursor.column - 1);
+            let end = byte_index(line, cursor.column);
             line.replace_range(start..end, "");
             cursor.column -= 1;
         } else if cursor.line > 0 {
@@ -755,8 +755,8 @@ impl CodeEditor {
             if cursor.column < line_char_count {
                 self.push_undo_snapshot_locked(&lines);
                 let line = &mut lines[cursor.line];
-                let start = char_to_byte(line, cursor.column);
-                let end = char_to_byte(line, cursor.column + 1);
+                let start = byte_index(line, cursor.column);
+                let end = byte_index(line, cursor.column + 1);
                 line.replace_range(start..end, "");
             } else if cursor.line + 1 < lines.len() {
                 self.push_undo_snapshot_locked(&lines);
@@ -1280,8 +1280,8 @@ impl CodeEditor {
             // Syntax-highlighted text, drawn as colored runs.
             let segments = line_color_segments(line, line_index, &highlights, self.text_color);
             for (start_col, end_col, color) in segments {
-                let start_byte = char_to_byte(line, start_col);
-                let end_byte = char_to_byte(line, end_col);
+                let start_byte = byte_index(line, start_col);
+                let end_byte = byte_index(line, end_col);
                 if start_byte >= end_byte {
                     continue;
                 }
@@ -1432,23 +1432,7 @@ impl Element for CodeEditor {
         canvas.restore();
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!();
 
     fn wants_focus(&self) -> bool {
         self.enabled
@@ -1677,22 +1661,6 @@ impl Element for CodeEditor {
         }
         true
     }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 /// Creates a code editor.
@@ -1707,13 +1675,6 @@ pub fn code_editor_plain() -> CodeEditor {
 }
 
 // --- helpers -----------------------------------------------------------
-
-fn char_to_byte(line: &str, column: usize) -> usize {
-    line.char_indices()
-        .nth(column)
-        .map(|(i, _)| i)
-        .unwrap_or(line.len())
-}
 
 /// Whether `c` can be part of an identifier word for the built-in local
 /// suggestion engine -- deliberately just `[A-Za-z0-9_]`, matching Rust
@@ -1748,18 +1709,18 @@ fn extract_range(lines: &[String], a: CursorPos, b: CursorPos) -> String {
 
     if start.line == end.line {
         let line = &lines[start.line];
-        let sb = char_to_byte(line, start.column);
-        let eb = char_to_byte(line, end.column);
+        let sb = byte_index(line, start.column);
+        let eb = byte_index(line, end.column);
         line[sb..eb].to_string()
     } else {
         let mut out = String::new();
-        let start_byte = char_to_byte(&lines[start.line], start.column);
+        let start_byte = byte_index(&lines[start.line], start.column);
         out.push_str(&lines[start.line][start_byte..]);
         for line in &lines[start.line + 1..end.line] {
             out.push('\n');
             out.push_str(line);
         }
-        let end_byte = char_to_byte(&lines[end.line], end.column);
+        let end_byte = byte_index(&lines[end.line], end.column);
         out.push('\n');
         out.push_str(&lines[end.line][..end_byte]);
         out
@@ -1777,12 +1738,12 @@ fn delete_range_inner(lines: &mut Vec<String>, a: CursorPos, b: CursorPos, curso
 
     if start.line == end.line {
         let line = &mut lines[start.line];
-        let sb = char_to_byte(line, start.column);
-        let eb = char_to_byte(line, end.column);
+        let sb = byte_index(line, start.column);
+        let eb = byte_index(line, end.column);
         line.replace_range(sb..eb, "");
     } else {
-        let start_byte = char_to_byte(&lines[start.line], start.column);
-        let end_byte = char_to_byte(&lines[end.line], end.column);
+        let start_byte = byte_index(&lines[start.line], start.column);
+        let end_byte = byte_index(&lines[end.line], end.column);
         let remainder = lines[end.line][end_byte..].to_string();
 
         lines[start.line].truncate(start_byte);
@@ -2108,10 +2069,10 @@ mod editor_interaction_tests {
             fn stretch(&self) -> ViewStretch {
                 ViewStretch::new(1.0, 1.0)
             }
-            fn as_any(&self) -> &dyn Any {
+            fn as_any(&self) -> &dyn std::any::Any {
                 self
             }
-            fn as_any_mut(&mut self) -> &mut dyn Any {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
                 self
             }
         }

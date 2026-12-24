@@ -993,7 +993,6 @@ mod tests {
             open_delim.math_box.content,
             MathBoxContent::Rule(RuleKind::Delimiter {
                 kind: DelimiterKind::Paren,
-                is_open: _,
                 ..
             })
         ));
@@ -1001,7 +1000,6 @@ mod tests {
             close_delim.math_box.content,
             MathBoxContent::Rule(RuleKind::Delimiter {
                 kind: DelimiterKind::Paren,
-                is_open: _,
                 ..
             })
         ));

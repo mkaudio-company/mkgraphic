@@ -5,9 +5,10 @@ use super::{Element, FocusRequest, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
+use crate::support::text::byte_index;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, KeyCode, KeyInfo, MouseButton, MouseButtonKind, TextInfo};
-use std::any::Any;
+use std::ops::Range;
 use std::sync::RwLock;
 
 /// Text box state.
@@ -82,10 +83,7 @@ impl TextBox {
 
     /// Sets the initial text.
     pub fn text(self, text: impl Into<String>) -> Self {
-        let s: String = text.into();
-        let len = s.len();
-        *self.text.write().unwrap() = s;
-        *self.cursor_pos.write().unwrap() = len;
+        self.set_text(text);
         self
     }
 
@@ -148,7 +146,7 @@ impl TextBox {
     /// Sets the text.
     pub fn set_text(&self, text: impl Into<String>) {
         let s: String = text.into();
-        let len = s.len();
+        let len = s.chars().count();
         *self.text.write().unwrap() = s;
         *self.cursor_pos.write().unwrap() = len;
         *self.selection_start.write().unwrap() = None;
@@ -202,205 +200,82 @@ impl TextBox {
         )
     }
 
-    /// Inserts text at cursor position.
+    /// Returns the current selection, in characters, if there is one.
+    fn selection(&self) -> Option<Range<usize>> {
+        let start = (*self.selection_start.read().unwrap())?;
+        let cursor = *self.cursor_pos.read().unwrap();
+        Some(start.min(cursor)..start.max(cursor))
+    }
+
+    /// Replaces a range of characters, and puts the cursor behind the new
+    /// text.
+    fn replace(&self, range: Range<usize>, new: &str) {
+        let mut text = self.text.write().unwrap();
+        let bytes = byte_index(&text, range.start)..byte_index(&text, range.end);
+        text.replace_range(bytes, new);
+        *self.cursor_pos.write().unwrap() = range.start + new.chars().count();
+        *self.selection_start.write().unwrap() = None;
+    }
+
+    /// Inserts text at cursor position, in place of the selection if any.
     fn insert_text(&self, s: &str) {
-        let mut text = self.text.write().unwrap();
-        let mut cursor_pos = self.cursor_pos.write().unwrap();
-        let mut selection_start = self.selection_start.write().unwrap();
-
-        // Delete selection if any
-        if let Some(sel_start) = *selection_start {
-            let start = sel_start.min(*cursor_pos);
-            let end = sel_start.max(*cursor_pos);
-
-            // Find byte indices
-            let start_byte = text
-                .char_indices()
-                .nth(start)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
-            let end_byte = text
-                .char_indices()
-                .nth(end)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
-
-            text.replace_range(start_byte..end_byte, "");
-            *cursor_pos = start;
-            *selection_start = None;
-        }
-
-        // Insert new text
-        let byte_pos = text
-            .char_indices()
-            .nth(*cursor_pos)
-            .map(|(i, _)| i)
-            .unwrap_or(text.len());
-        text.insert_str(byte_pos, s);
-        *cursor_pos += s.chars().count();
+        let cursor = *self.cursor_pos.read().unwrap();
+        self.replace(self.selection().unwrap_or(cursor..cursor), s);
     }
 
-    /// Deletes character before cursor.
+    /// Deletes the selection, or else the character before the cursor.
     fn delete_backward(&self) {
-        let mut text = self.text.write().unwrap();
-        let mut cursor_pos = self.cursor_pos.write().unwrap();
-        let mut selection_start = self.selection_start.write().unwrap();
-
-        if let Some(sel_start) = *selection_start {
-            // Delete selection
-            let start = sel_start.min(*cursor_pos);
-            let end = sel_start.max(*cursor_pos);
-
-            let start_byte = text
-                .char_indices()
-                .nth(start)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
-            let end_byte = text
-                .char_indices()
-                .nth(end)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
-
-            text.replace_range(start_byte..end_byte, "");
-            *cursor_pos = start;
-            *selection_start = None;
-        } else if *cursor_pos > 0 {
-            let prev_pos = *cursor_pos - 1;
-            let start_byte = text
-                .char_indices()
-                .nth(prev_pos)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let end_byte = text
-                .char_indices()
-                .nth(*cursor_pos)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
-
-            text.replace_range(start_byte..end_byte, "");
-            *cursor_pos = prev_pos;
-        }
+        let cursor = *self.cursor_pos.read().unwrap();
+        let range = self.selection();
+        self.replace(range.unwrap_or(cursor.saturating_sub(1)..cursor), "");
     }
 
-    /// Deletes character after cursor.
+    /// Deletes the selection, or else the character after the cursor.
     fn delete_forward(&self) {
-        let mut text = self.text.write().unwrap();
+        let cursor = *self.cursor_pos.read().unwrap();
+        self.replace(self.selection().unwrap_or(cursor..cursor + 1), "");
+    }
+
+    /// Returns the number of characters.
+    fn char_count(&self) -> usize {
+        self.text.read().unwrap().chars().count()
+    }
+
+    /// Moves the cursor, selecting the text in between if `select` is set.
+    fn move_cursor(&self, pos: usize, select: bool) {
         let mut cursor_pos = self.cursor_pos.write().unwrap();
         let mut selection_start = self.selection_start.write().unwrap();
-
-        if let Some(sel_start) = *selection_start {
-            // Delete selection
-            let start = sel_start.min(*cursor_pos);
-            let end = sel_start.max(*cursor_pos);
-
-            let start_byte = text
-                .char_indices()
-                .nth(start)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
-            let end_byte = text
-                .char_indices()
-                .nth(end)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
-
-            text.replace_range(start_byte..end_byte, "");
-            *cursor_pos = start;
-            *selection_start = None;
-        } else {
-            let char_count = text.chars().count();
-            if *cursor_pos < char_count {
-                let start_byte = text
-                    .char_indices()
-                    .nth(*cursor_pos)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-                let end_byte = text
-                    .char_indices()
-                    .nth(*cursor_pos + 1)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-
-                text.replace_range(start_byte..end_byte, "");
-            }
-        }
+        *selection_start = select.then(|| selection_start.unwrap_or(*cursor_pos));
+        *cursor_pos = pos;
     }
 
     /// Moves cursor left.
     fn move_left(&self, select: bool) {
-        let mut cursor_pos = self.cursor_pos.write().unwrap();
-        let mut selection_start = self.selection_start.write().unwrap();
-
-        if select {
-            if selection_start.is_none() {
-                *selection_start = Some(*cursor_pos);
-            }
-        } else {
-            *selection_start = None;
-        }
-
-        if *cursor_pos > 0 {
-            *cursor_pos -= 1;
-        }
+        let cursor = *self.cursor_pos.read().unwrap();
+        self.move_cursor(cursor.saturating_sub(1), select);
     }
 
     /// Moves cursor right.
     fn move_right(&self, select: bool) {
-        let text = self.text.read().unwrap();
-        let char_count = text.chars().count();
-        drop(text);
-
-        let mut cursor_pos = self.cursor_pos.write().unwrap();
-        let mut selection_start = self.selection_start.write().unwrap();
-
-        if select {
-            if selection_start.is_none() {
-                *selection_start = Some(*cursor_pos);
-            }
-        } else {
-            *selection_start = None;
-        }
-
-        if *cursor_pos < char_count {
-            *cursor_pos += 1;
-        }
+        let cursor = *self.cursor_pos.read().unwrap();
+        self.move_cursor((cursor + 1).min(self.char_count()), select);
     }
 
     /// Moves cursor to start.
     fn move_home(&self, select: bool) {
-        let mut cursor_pos = self.cursor_pos.write().unwrap();
-        let mut selection_start = self.selection_start.write().unwrap();
-
-        if select {
-            if selection_start.is_none() {
-                *selection_start = Some(*cursor_pos);
-            }
-        } else {
-            *selection_start = None;
-        }
-
-        *cursor_pos = 0;
+        self.move_cursor(0, select);
     }
 
     /// Moves cursor to end.
     fn move_end(&self, select: bool) {
-        let text = self.text.read().unwrap();
-        let char_count = text.chars().count();
-        drop(text);
+        self.move_cursor(self.char_count(), select);
+    }
 
-        let mut cursor_pos = self.cursor_pos.write().unwrap();
-        let mut selection_start = self.selection_start.write().unwrap();
-
-        if select {
-            if selection_start.is_none() {
-                *selection_start = Some(*cursor_pos);
-            }
-        } else {
-            *selection_start = None;
+    /// Calls the change callback.
+    fn changed(&self) {
+        if let Some(ref callback) = self.on_change {
+            callback(&self.get_text());
         }
-
-        *cursor_pos = char_count;
     }
 
     /// Handles an Enter keypress: Shift+Enter inserts a literal newline
@@ -411,9 +286,7 @@ impl TextBox {
     fn handle_enter(&self, shift: bool) {
         if shift {
             self.insert_text("\n");
-            if let Some(ref callback) = self.on_change {
-                callback(&self.get_text());
-            }
+            self.changed();
         } else if let Some(ref callback) = self.on_enter {
             callback(&self.get_text());
         }
@@ -421,42 +294,29 @@ impl TextBox {
 
     /// Selects all text.
     fn select_all(&self) {
-        let text = self.text.read().unwrap();
-        let char_count = text.chars().count();
-        drop(text);
-
-        *self.selection_start.write().unwrap() = Some(0);
-        *self.cursor_pos.write().unwrap() = char_count;
+        self.move_home(false);
+        self.move_end(true);
     }
 
-    /// Copies the current selection to the system clipboard, if any.
+    /// Copies the current selection to the system clipboard, if any. A
+    /// password is not copied.
     fn copy_selection(&self) {
-        let Some(sel_start) = *self.selection_start.read().unwrap() else {
+        let Some(range) = self.selection().filter(|_| !self.password_mode) else {
             return;
         };
-        let cursor_pos = *self.cursor_pos.read().unwrap();
-        let start = sel_start.min(cursor_pos);
-        let end = sel_start.max(cursor_pos);
-        let selected: String = self
-            .text
-            .read()
-            .unwrap()
-            .chars()
-            .skip(start)
-            .take(end - start)
-            .collect();
-        crate::host::set_clipboard(&selected);
+        let text = self.text.read().unwrap();
+        crate::host::set_clipboard(
+            &text[byte_index(&text, range.start)..byte_index(&text, range.end)],
+        );
     }
 
-    /// Copies the current selection (if any) then deletes it -- `Some`
-    /// selection start makes `delete_backward` remove exactly the
-    /// selection, same as a plain Delete/Backspace on a selection would.
+    /// Copies the current selection (if any) then deletes it. Does nothing to a
+    /// password, which can't be copied.
     fn cut_selection(&self) {
-        if self.selection_start.read().unwrap().is_none() {
-            return;
+        if self.selection().is_some() && !self.password_mode {
+            self.copy_selection();
+            self.delete_backward();
         }
-        self.copy_selection();
-        self.delete_backward();
     }
 
     /// Inserts the clipboard's text at the cursor, replacing the current
@@ -691,23 +551,7 @@ impl Element for TextBox {
         self.draw_caret(ctx);
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!(TextBoxState::Disabled => TextBoxState::Idle);
 
     fn wants_focus(&self) -> bool {
         self.enabled
@@ -739,9 +583,7 @@ impl Element for TextBox {
 
             // Set cursor position based on click location
             let char_width = self.font_size * 0.6;
-            let text = self.text.read().unwrap();
-            let char_count = text.chars().count();
-            drop(text);
+            let char_count = self.char_count();
 
             let rel_x = btn.pos.x - ctx.bounds.left - self.padding;
             let pos = ((rel_x / char_width).round() as usize).min(char_count);
@@ -794,16 +636,12 @@ impl Element for TextBox {
             }
             KeyCode::Backspace => {
                 self.delete_backward();
-                if let Some(ref callback) = self.on_change {
-                    callback(&self.get_text());
-                }
+                self.changed();
                 return true;
             }
             KeyCode::Delete => {
                 self.delete_forward();
-                if let Some(ref callback) = self.on_change {
-                    callback(&self.get_text());
-                }
+                self.changed();
                 return true;
             }
             KeyCode::Enter => {
@@ -820,16 +658,12 @@ impl Element for TextBox {
             }
             KeyCode::X if ctrl => {
                 self.cut_selection();
-                if let Some(ref callback) = self.on_change {
-                    callback(&self.get_text());
-                }
+                self.changed();
                 return true;
             }
             KeyCode::V if ctrl => {
                 self.paste_clipboard();
-                if let Some(ref callback) = self.on_change {
-                    callback(&self.get_text());
-                }
+                self.changed();
                 return true;
             }
             _ => {}
@@ -857,9 +691,7 @@ impl Element for TextBox {
         if !c.is_control() {
             let s = c.to_string();
             self.insert_text(&s);
-            if let Some(ref callback) = self.on_change {
-                callback(&self.get_text());
-            }
+            self.changed();
         }
 
         true
@@ -885,28 +717,6 @@ impl Element for TextBox {
         }
 
         true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-        let mut box_state = self.state.write().unwrap();
-        if !state {
-            *box_state = TextBoxState::Disabled;
-        } else if *box_state == TextBoxState::Disabled {
-            *box_state = TextBoxState::Idle;
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -967,5 +777,46 @@ mod tests {
         assert_eq!(TextBox::row_col_for_pos(text, 3), (1, 0));
         assert_eq!(TextBox::row_col_for_pos(text, 7), (2, 0));
         assert_eq!(TextBox::row_col_for_pos(text, 8), (2, 1));
+    }
+
+    #[test]
+    fn deleting_works_behind_text_that_is_not_ascii() {
+        let text_box = TextBox::new().text("héllo 안녕");
+        text_box.delete_backward();
+        assert_eq!(text_box.get_text(), "héllo 안");
+        text_box.set_text("안녕");
+        text_box.insert_text("!");
+        assert_eq!(text_box.get_text(), "안녕!");
+        text_box.move_home(false);
+        text_box.delete_forward();
+        assert_eq!(text_box.get_text(), "녕!");
+        text_box.delete_backward();
+        assert_eq!(text_box.get_text(), "녕!");
+        text_box.move_end(false);
+        text_box.delete_forward();
+        assert_eq!(text_box.get_text(), "녕!");
+    }
+
+    #[test]
+    fn typing_replaces_the_selection() {
+        let text_box = TextBox::new().text("one two");
+        for _ in 0..3 {
+            text_box.move_left(true);
+        }
+        assert_eq!(text_box.selection(), Some(4..7));
+        text_box.insert_text("2");
+        assert_eq!(text_box.get_text(), "one 2");
+        assert_eq!(text_box.selection(), None);
+        text_box.select_all();
+        text_box.delete_backward();
+        assert_eq!(text_box.get_text(), "");
+    }
+
+    #[test]
+    fn a_password_cannot_be_cut() {
+        let text_box = TextBox::new().text("secret").password(true);
+        text_box.select_all();
+        text_box.cut_selection();
+        assert_eq!(text_box.get_text(), "secret");
     }
 }

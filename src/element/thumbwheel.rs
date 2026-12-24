@@ -6,7 +6,6 @@ use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, MouseButton, MouseButtonKind};
-use std::any::Any;
 use std::sync::RwLock;
 
 /// Thumbwheel orientation.
@@ -229,23 +228,7 @@ impl Element for Thumbwheel {
         self.draw_ticks(ctx);
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!(ThumbwheelState::Disabled => ThumbwheelState::Normal);
 
     fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
         if !self.enabled || btn.button != MouseButtonKind::Left {
@@ -345,28 +328,6 @@ impl Element for Thumbwheel {
         }
 
         true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-        let mut wheel_state = self.state.write().unwrap();
-        if !state {
-            *wheel_state = ThumbwheelState::Disabled;
-        } else if *wheel_state == ThumbwheelState::Disabled {
-            *wheel_state = ThumbwheelState::Normal;
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

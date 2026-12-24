@@ -7,7 +7,6 @@ use crate::support::point::Point;
 use crate::support::rect::Rect;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, MouseButton, MouseButtonKind};
-use std::any::Any;
 use std::sync::RwLock;
 
 /// Slider state.
@@ -308,23 +307,7 @@ impl Element for Slider {
         self.draw_thumb(ctx);
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!(SliderState::Disabled => SliderState::Normal);
 
     fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
         if !self.enabled || btn.button != MouseButtonKind::Left {
@@ -390,28 +373,6 @@ impl Element for Slider {
         }
 
         true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-        let mut slider_state = self.state.write().unwrap();
-        if !state {
-            *slider_state = SliderState::Disabled;
-        } else if *slider_state == SliderState::Disabled {
-            *slider_state = SliderState::Normal;
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

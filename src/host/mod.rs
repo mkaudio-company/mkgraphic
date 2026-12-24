@@ -18,42 +18,95 @@ pub use macos::{choose_file_to_open, choose_file_to_save, choose_folder, MacOSAp
 use macos::{get_clipboard as platform_get_clipboard, set_clipboard as platform_set_clipboard};
 
 #[cfg(target_os = "windows")]
+use self::windows::{
+    get_clipboard as platform_get_clipboard, set_clipboard as platform_set_clipboard,
+};
+#[cfg(target_os = "windows")]
 pub use self::windows::{WindowsApp, WindowsTimer, WindowsWindow};
 
 #[cfg(target_os = "linux")]
 pub use self::linux::{LinuxApp, LinuxTimer, LinuxWindow};
 
+use std::cell::RefCell;
+
+use crate::element::context::Context;
 use crate::element::ElementPtr;
+use crate::support::canvas::Canvas;
+use crate::support::color::Color;
 use crate::support::point::Extent;
+use crate::support::rect::Rect;
 use crate::view::View;
 
 #[cfg(target_os = "macos")]
 use objc2_foundation::MainThreadMarker;
 
+/// Calls `f` with a context for passing an event to the content of a window.
+///
+/// Elements need a canvas to measure text, but don't draw with it here.
+fn with_event_context<R>(size: Extent, f: impl FnOnce(&Context) -> R) -> Option<R> {
+    let canvas = RefCell::new(Canvas::new(1, 1)?);
+    let view = View::new(size);
+    let bounds = Rect::new(0.0, 0.0, size.x, size.y);
+    Some(f(&Context::new(&view, &canvas, bounds)))
+}
+
+/// Draws the content of a window with the given size in points, at `scale`
+/// pixels per point.
+fn render_content(canvas: &mut Canvas, content: Option<&ElementPtr>, size: Extent, scale: f32) {
+    // Clear with dark background
+    canvas.clear(Color::new(0.2, 0.2, 0.2, 1.0));
+
+    // Establish the HiDPI base scale so element drawing (which
+    // operates entirely in logical points) rasterizes across the
+    // full physical pixel resolution of the canvas.
+    canvas.reset_transform();
+    canvas.scale(scale, scale);
+
+    let (Some(content), Some(placeholder)) = (content, Canvas::new(1, 1)) else {
+        return;
+    };
+    let mut view = View::new(size);
+    view.set_scale(scale);
+
+    // The context needs the canvas in a RefCell: take it out, draw, then put
+    // it back.
+    let canvas_cell = RefCell::new(std::mem::replace(canvas, placeholder));
+    let bounds = Rect::new(0.0, 0.0, size.x, size.y);
+    let ctx = Context::new(&view, &canvas_cell, bounds);
+
+    // Draw the content element, then every overlay (an expanded dropdown
+    // popup, etc.) in a genuinely separate second pass over the *whole* tree
+    // -- not embedded in `draw` itself, which was a real bug for any overlay
+    // nested more than one level deep (see the comment at
+    // `element::composite::Children::draw_overlay`).
+    content.draw(&ctx);
+    content.draw_overlay(&ctx);
+
+    *canvas = canvas_cell.into_inner();
+}
+
 /// Reads the system clipboard's plain-text contents, or an empty string
-/// if it holds none (empty, or a non-text item) -- macOS-only for now
-/// (real `NSPasteboard` read); Windows/Linux have no clipboard backend
-/// wired up yet, so this always returns empty there.
+/// if it holds none (empty, or a non-text item). Linux has no clipboard
+/// backend wired up yet, so this always returns empty there.
 pub fn get_clipboard() -> String {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         platform_get_clipboard()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         String::new()
     }
 }
 
 /// Writes `text` to the system clipboard, replacing its previous
-/// contents -- macOS-only for now (real `NSPasteboard` write);
-/// Windows/Linux silently do nothing.
+/// contents. Linux has no clipboard backend yet and silently does nothing.
 pub fn set_clipboard(text: &str) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         platform_set_clipboard(text);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = text;
     }
@@ -225,7 +278,11 @@ impl Window {
         #[cfg(target_os = "macos")]
         let macos_window = {
             MainThreadMarker::new().map(|mtm| {
-                MacOSWindow::new_with_style(&builder.title, builder.size, builder.style, mtm)
+                let window =
+                    MacOSWindow::new_with_style(&builder.title, builder.size, builder.style, mtm);
+                window.set_size_limits(builder.min_size, builder.max_size);
+                window.set_position(builder.position);
+                window
             })
         };
         #[cfg(target_os = "windows")]
@@ -299,9 +356,15 @@ impl Window {
         self.position
     }
 
-    /// Sets the window position.
+    /// Sets the position of the top left corner of the window on the screen.
+    ///
+    /// macOS-only for now, elsewhere the window manager places the window.
     pub fn set_position(&mut self, pos: WindowPosition) {
         self.position = pos;
+        #[cfg(target_os = "macos")]
+        if let Some(ref win) = self.macos_window {
+            win.set_position(pos);
+        }
     }
 
     /// Returns a reference to the view.
@@ -393,7 +456,28 @@ impl Window {
 
     /// Returns whether the window is visible.
     pub fn is_visible(&self) -> bool {
-        true // Placeholder
+        #[cfg(target_os = "macos")]
+        {
+            self.macos_window
+                .as_ref()
+                .is_some_and(|window| window.is_visible())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.windows_window
+                .as_ref()
+                .is_some_and(|window| window.is_visible())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_window
+                .as_ref()
+                .is_some_and(|window| window.is_visible())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
     }
 
     /// Triggers a refresh of the window.
