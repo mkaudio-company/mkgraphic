@@ -117,7 +117,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mkgraphic = "0.3"
+mkgraphic = "0.5"
 ```
 
 ### Basic Example
@@ -387,7 +387,7 @@ conflicting with it.
 
 ## Changelog
 
-### Unreleased
+### 0.5.0
 
 Fixed:
 - `halign`, `valign` and the functions built on them had no effect. They now give the element the minimum size it asks for, at the requested position.
