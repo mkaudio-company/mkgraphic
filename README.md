@@ -402,6 +402,7 @@ Fixed:
 - `View` draws its content and passes on events, and `view::clipboard`, `view::set_clipboard` and `view::set_cursor` work.
 - Math: symbols have the height and depth of their own shape, and the space between them follows TeX's rules.
 - Windows: position, style, size limits and `on_focus` work, and `size` is that of the content, in points. Drags continue outside of the window. Horizontal scrolling, double clicks and characters such as emoji work. An element may close its own window.
+- Linux: text is drawn even if the system's default font is not installed.
 - Linux: position, style, size limits, `on_focus` and the clipboard work, and windows are scaled on HiDPI screens. Text follows the keyboard layout. Closing a window no longer ends the whole app.
 
 Added:

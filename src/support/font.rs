@@ -149,6 +149,61 @@ impl Default for Font {
     }
 }
 
+/// Points the generic families to fonts that are installed. By default they
+/// have names such as Arial, or the first choice of the fontconfig files,
+/// which many Linux systems lack; no text would be drawn then.
+fn resolve_generic_families(db: &mut fontdb::Database) {
+    use fontdb::{Database, Family};
+
+    type SetFamily = fn(&mut Database, String);
+    let sans = ["DejaVu Sans", "Noto Sans", "Liberation Sans", "Ubuntu"];
+    let serif = ["DejaVu Serif", "Noto Serif", "Liberation Serif"];
+    let mono = ["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono"];
+    let families: [(Family, &[&str], SetFamily); 5] = [
+        (Family::SansSerif, &sans, Database::set_sans_serif_family),
+        (Family::Serif, &serif, Database::set_serif_family),
+        (Family::Monospace, &mono, Database::set_monospace_family),
+        (Family::Cursive, &[], Database::set_cursive_family),
+        (Family::Fantasy, &[], Database::set_fantasy_family),
+    ];
+    for (family, candidates, set_family) in families {
+        if is_installed(db, family) {
+            continue;
+        }
+        let known = candidates
+            .iter()
+            .find(|name| is_installed(db, Family::Name(name)))
+            .map(|name| name.to_string());
+        let monospaced = family == Family::Monospace;
+        let any = || {
+            db.faces()
+                .filter(|face| face.style == fontdb::Style::Normal)
+                .find(|face| face.monospaced == monospaced)
+                .and_then(|face| Some(face.families.first()?.0.clone()))
+        };
+        // Sans-serif comes first, so the others can take the same font.
+        let sans_serif = || {
+            is_installed(db, Family::SansSerif)
+                .then(|| db.family_name(&Family::SansSerif).to_string())
+        };
+        let name = match family {
+            Family::SansSerif | Family::Monospace => known.or_else(any).or_else(sans_serif),
+            _ => known.or_else(sans_serif),
+        };
+        if let Some(name) = name {
+            set_family(db, name);
+        }
+    }
+}
+
+fn is_installed(db: &fontdb::Database, family: fontdb::Family) -> bool {
+    let query = fontdb::Query {
+        families: &[family],
+        ..Default::default()
+    };
+    db.query(&query).is_some()
+}
+
 /// A font database for managing loaded fonts.
 pub struct FontDatabase {
     db: fontdb::Database,
@@ -166,6 +221,7 @@ impl FontDatabase {
     pub fn with_system_fonts() -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        resolve_generic_families(&mut db);
         Self { db }
     }
 
@@ -224,6 +280,33 @@ mod tests {
         assert_eq!(font.family(), "Helvetica");
         assert_eq!(font.weight(), FontWeight::Bold);
         assert_eq!(font.style(), FontStyle::Italic);
+    }
+
+    #[test]
+    fn generic_families_are_installed_fonts() {
+        use fontdb::Family;
+
+        let mut db = FontDatabase::system().inner().clone();
+        if db.is_empty() {
+            eprintln!("skipping: no fonts installed on this system");
+            return;
+        }
+        let missing = "Not An Installed Font";
+        db.set_sans_serif_family(missing);
+        db.set_serif_family(missing);
+        db.set_monospace_family(missing);
+        db.set_cursive_family(missing);
+        db.set_fantasy_family(missing);
+        resolve_generic_families(&mut db);
+        for family in [
+            Family::SansSerif,
+            Family::Serif,
+            Family::Monospace,
+            Family::Cursive,
+            Family::Fantasy,
+        ] {
+            assert!(is_installed(&db, family), "{family:?}");
+        }
     }
 
     #[test]

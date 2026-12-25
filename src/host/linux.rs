@@ -1541,13 +1541,17 @@ mod tests {
 
     /// Runs the app until nothing has happened for a moment.
     fn settle(app: &mut LinuxApp) {
-        while app.inner.wait_readable(Some(Duration::from_millis(100))) {
+        loop {
+            let mut idle = true;
             while let Ok(Some(event)) = app.next_event() {
                 app.handle_event(event);
+                idle = false;
             }
-        }
-        while let Ok(Some(event)) = app.next_event() {
-            app.handle_event(event);
+            // As in `run`, requests that a handler made are sent now.
+            app.inner.conn.flush().unwrap();
+            if !app.inner.wait_readable(Some(Duration::from_millis(100))) && idle {
+                break;
+            }
         }
     }
 
