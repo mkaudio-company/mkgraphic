@@ -5,19 +5,13 @@
 //! its parent's, not stacking top-left rectangles the way the rest of
 //! this crate's layout usually works.
 //!
-//! **Known simplification**: box `height`/`depth` for a single glyph use
-//! the *font's* real ascent/descent (`Canvas::font_metrics`), not that
-//! specific glyph's own ink extents -- this crate has no per-glyph
-//! bounding-box API, and adding one is out of scope here. This means,
-//! e.g., a lone `x` (no descender) and a lone `g` (has one) report
-//! identical `height`/`depth` today. Visually close enough for chat-reply
-//! math; a real fix would read each glyph's outline bbox via
-//! `ttf_parser::Face::glyph_bounding_box`.
+//! The `height` and `depth` of glyphs are those of their own shapes, not of the
+//! font: an `x` is lower than an `h`, and only a `g` has a depth.
 
 use crate::support::canvas::Canvas;
 use crate::support::font::Font;
 
-use super::ast::{BigOpKind, DelimiterKind, MathNode};
+use super::ast::{AtomClass, BigOpKind, DelimiterKind, MathNode};
 use super::style::{FontParams, MathStyle};
 
 #[derive(Debug, Clone)]
@@ -138,55 +132,94 @@ fn layout_symbol(glyph: char, style: MathStyle, font_size: f32, canvas: &mut Can
     } else {
         Font::sans_serif()
     };
+    glyphs_box(glyph.to_string(), font, scaled_size, canvas)
+}
+
+/// Lays out glyphs, with the extent of their own shapes.
+fn glyphs_box(text: String, font: Font, font_size: f32, canvas: &mut Canvas) -> MathBox {
     canvas.font(font.clone());
-    canvas.font_size(scaled_size);
-    let text = glyph.to_string();
+    canvas.font_size(font_size);
     let width = canvas.text_width(&text);
-    let metrics = canvas.font_metrics();
+    let (height, depth) = canvas.ink_extent(&text).unwrap_or((0.0, 0.0));
     MathBox {
         width,
-        height: metrics.ascent,
-        depth: metrics.descent,
+        height: height.max(0.0),
+        depth: depth.max(0.0),
         content: MathBoxContent::Glyphs {
             text,
             font,
-            font_size: scaled_size,
+            font_size,
         },
     }
 }
 
 fn layout_text(text: &str, style: MathStyle, font_size: f32, canvas: &mut Canvas) -> MathBox {
     let scaled_size = font_size * style.size_scale();
-    let font = Font::sans_serif();
-    canvas.font(font.clone());
-    canvas.font_size(scaled_size);
-    let width = canvas.text_width(text);
-    let metrics = canvas.font_metrics();
-    MathBox {
-        width,
-        height: metrics.ascent,
-        depth: metrics.descent,
-        content: MathBoxContent::Glyphs {
-            text: text.to_string(),
-            font,
-            font_size: scaled_size,
-        },
+    glyphs_box(text.to_string(), Font::sans_serif(), scaled_size, canvas)
+}
+
+/// Returns the class that a node has as part of a row.
+fn atom_class(node: &MathNode) -> AtomClass {
+    match node {
+        MathNode::Symbol { class, .. } => *class,
+        MathNode::Script { base, .. } => atom_class(base),
+        MathNode::Frac { .. } | MathNode::Delimited { .. } => AtomClass::Inner,
+        MathNode::BigOp { .. } => AtomClass::Op,
+        MathNode::Row(_) | MathNode::Text(_) | MathNode::Sqrt(_) => AtomClass::Ord,
     }
 }
 
-/// Concatenates atoms left to right with one small fixed gap between
-/// each pair -- real TeX Rule 20 varies this gap by the adjacent atoms'
-/// `AtomClass` pairing (e.g. more space around a binary operator than
-/// around ordinary/ordinary); deferred for v1, see `AtomClass`'s own doc
-/// comment for why that's a documented simplification, not an oversight.
+/// Returns the classes of the nodes in a row. A binary operator without an
+/// operand on both sides, like the minus in `-x`, is an ordinary symbol.
+fn row_classes(items: &[MathNode]) -> Vec<AtomClass> {
+    use AtomClass::*;
+
+    let mut classes: Vec<_> = items.iter().map(atom_class).collect();
+    for i in 0..classes.len() {
+        let after_operand = i > 0 && !matches!(classes[i - 1], Bin | Op | Rel | Open | Punct);
+        let before_operand = !matches!(classes.get(i + 1), None | Some(Rel | Close | Punct));
+        if classes[i] == Bin && !(after_operand && before_operand) {
+            classes[i] = Ord;
+        }
+    }
+    classes
+}
+
+/// Returns the space between two adjacent atoms, in units of the font size
+/// (TeXbook ch. 18, Rule 20). Small styles have less of it.
+fn atom_space(left: AtomClass, right: AtomClass, style: MathStyle) -> f32 {
+    use AtomClass::*;
+
+    const THIN: f32 = 3.0 / 18.0;
+    const MEDIUM: f32 = 4.0 / 18.0;
+    const THICK: f32 = 5.0 / 18.0;
+
+    match (left, right) {
+        (Ord | Close | Inner | Op, Op) | (Op, Ord) => return THIN,
+        _ if style.size_scale() < 1.0 => return 0.0,
+        _ => {}
+    }
+    match (left, right) {
+        (Open, _) | (_, Close) if left != Punct => 0.0,
+        (Bin, _) | (_, Bin) => MEDIUM,
+        (Rel, Rel | Punct) => 0.0,
+        (Punct, _) => THIN,
+        (Rel, _) | (_, Rel) => THICK,
+        (Inner, Ord | Open | Punct | Inner) | (Ord | Op | Close, Inner) => THIN,
+        _ => 0.0,
+    }
+}
+
+/// Places atoms left to right, with the space between them that their classes
+/// ask for.
 fn layout_row(
     items: &[MathNode],
     style: MathStyle,
     font_size: f32,
     canvas: &mut Canvas,
 ) -> MathBox {
-    let params = FontParams::for_size(font_size * style.size_scale());
-    let gap = params.default_rule_thickness * 3.0;
+    let classes = row_classes(items);
+    let em = font_size * style.size_scale();
 
     let mut children = Vec::with_capacity(items.len());
     let mut x = 0.0f32;
@@ -195,7 +228,7 @@ fn layout_row(
 
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            x += gap;
+            x += atom_space(classes[i - 1], classes[i], style) * em;
         }
         let child_box = layout_math(item, style, font_size, canvas);
         height = height.max(child_box.height);
@@ -550,21 +583,7 @@ fn layout_bigop(
     let params = FontParams::for_size(font_size);
     let scaled_size = font_size * style.size_scale();
     let op_text = kind.glyph().to_string();
-    let op_font = Font::sans_serif();
-    canvas.font(op_font.clone());
-    canvas.font_size(scaled_size);
-    let op_width = canvas.text_width(&op_text);
-    let op_metrics = canvas.font_metrics();
-    let op_box = MathBox {
-        width: op_width,
-        height: op_metrics.ascent,
-        depth: op_metrics.descent,
-        content: MathBoxContent::Glyphs {
-            text: op_text,
-            font: op_font,
-            font_size: scaled_size,
-        },
-    };
+    let op_box = glyphs_box(op_text, Font::sans_serif(), scaled_size, canvas);
 
     if style.is_display() && kind.display_limits() {
         layout_bigop_stacked(op_box, lower, upper, style, font_size, &params, canvas)
@@ -737,7 +756,11 @@ mod tests {
     #[test]
     fn a_row_concatenates_children_left_to_right_with_gaps() {
         let mut canvas = Canvas::new(200, 200).unwrap();
-        let row = MathNode::Row(vec![sym('x'), sym('y')]);
+        let relation = MathNode::Symbol {
+            glyph: '=',
+            class: AtomClass::Rel,
+        };
+        let row = MathNode::Row(vec![sym('x'), relation]);
         let math_box = layout_math(&row, MathStyle::Text, 20.0, &mut canvas);
         let MathBoxContent::Hlist(children) = &math_box.content else {
             panic!("expected Hlist")
@@ -750,6 +773,40 @@ mod tests {
         assert!(
             (math_box.width - (children[1].x_offset + children[1].math_box.width)).abs() < 1e-3
         );
+    }
+
+    #[test]
+    fn glyph_extents_depend_on_the_glyph() {
+        let mut canvas = Canvas::new(1, 1).unwrap();
+        let mut layout = |c| layout_math(&sym(c), MathStyle::Text, 20.0, &mut canvas);
+        let (x, h, g) = (layout('x'), layout('h'), layout('g'));
+        assert!(h.height > x.height * 1.2);
+        assert!(g.depth > x.depth + 2.0);
+    }
+
+    #[test]
+    fn spaces_depend_on_the_classes() {
+        use AtomClass::*;
+        let text = MathStyle::Text;
+        assert_eq!(atom_space(Ord, Ord, text), 0.0);
+        assert_eq!(atom_space(Ord, Bin, text), 4.0 / 18.0);
+        assert_eq!(atom_space(Rel, Ord, text), 5.0 / 18.0);
+        assert_eq!(atom_space(Punct, Ord, text), 3.0 / 18.0);
+        assert_eq!(atom_space(Punct, Close, text), 3.0 / 18.0);
+        assert_eq!(atom_space(Op, Open, text), 0.0);
+        assert_eq!(atom_space(Ord, Rel, MathStyle::Script), 0.0);
+        assert_eq!(atom_space(Ord, Op, MathStyle::Script), 3.0 / 18.0);
+    }
+
+    #[test]
+    fn a_leading_minus_is_not_a_binary_operator() {
+        use AtomClass::*;
+        let minus = || MathNode::Symbol {
+            glyph: '-',
+            class: Bin,
+        };
+        let row = [minus(), sym('x'), minus(), sym('y')];
+        assert_eq!(row_classes(&row), [Ord, Ord, Bin, Ord]);
     }
 
     #[test]

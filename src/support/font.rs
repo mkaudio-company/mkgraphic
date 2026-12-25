@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 /// Font weight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontWeight {
     Thin,
     ExtraLight,
@@ -36,7 +36,7 @@ impl FontWeight {
 }
 
 /// Font style (normal or italic).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontStyle {
     #[default]
     Normal,
@@ -45,7 +45,7 @@ pub enum FontStyle {
 }
 
 /// Font stretch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontStretch {
     UltraCondensed,
     ExtraCondensed,
@@ -60,7 +60,7 @@ pub enum FontStretch {
 }
 
 /// A font descriptor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Font {
     family: String,
     weight: FontWeight,

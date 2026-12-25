@@ -405,34 +405,21 @@ impl Element for List {
         scroll_vertically(ctx, &mut scroll, total_height, dir)
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
         if !self.enabled {
             return false;
         }
 
-        match status {
-            CursorTracking::Leaving => {
-                *self.hovered_index.write().unwrap() = None;
-            }
-            _ => {
-                let items = self.items.read().unwrap();
-                let mut hovered = self.hovered_index.write().unwrap();
-                *hovered = None;
-
-                for i in 0..items.len() {
-                    let bounds = self.item_bounds(ctx, i);
-                    if bounds.contains(p)
-                        && bounds.top >= ctx.bounds.top
-                        && bounds.bottom <= ctx.bounds.bottom
-                    {
-                        *hovered = Some(i);
-                        break;
-                    }
-                }
-            }
-        }
-
-        true
+        let hovered = match status {
+            CursorTracking::Leaving => None,
+            _ => (0..self.items.read().unwrap().len()).find(|&i| {
+                let bounds = self.item_bounds(ctx, i);
+                bounds.contains(p)
+                    && bounds.top >= ctx.bounds.top
+                    && bounds.bottom <= ctx.bounds.bottom
+            }),
+        };
+        super::update(&self.hovered_index, hovered)
     }
 }
 
@@ -760,37 +747,18 @@ impl Element for Dropdown {
         true
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
         if !self.enabled {
             return false;
         }
 
-        let expanded = *self.expanded.read().unwrap();
-
-        match status {
-            CursorTracking::Leaving => {
-                *self.hovered_index.write().unwrap() = None;
-            }
-            _ if expanded => {
-                let dropdown_rect = self.dropdown_bounds(ctx);
-                if dropdown_rect.contains(p) {
-                    let rel_y = p.y - dropdown_rect.top;
-                    let index = (rel_y / self.item_height()) as usize;
-                    *self.hovered_index.write().unwrap() = if index < self.items.len() {
-                        Some(index)
-                    } else {
-                        None
-                    };
-                } else {
-                    *self.hovered_index.write().unwrap() = None;
-                }
-            }
-            _ => {
-                *self.hovered_index.write().unwrap() = None;
-            }
-        }
-
-        true
+        let dropdown = self.dropdown_bounds(ctx);
+        let hovered = (!matches!(status, CursorTracking::Leaving)
+            && *self.expanded.read().unwrap()
+            && dropdown.contains(p))
+        .then(|| ((p.y - dropdown.top) / self.item_height()) as usize)
+        .filter(|&index| index < self.items.len());
+        super::update(&self.hovered_index, hovered)
     }
 
     fn enable(&mut self, state: bool) {

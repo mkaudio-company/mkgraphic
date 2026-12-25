@@ -5,6 +5,7 @@ use super::{Element, ViewLimits};
 use crate::support::color::Color;
 use crate::support::font::Font;
 use crate::support::point::Point;
+use crate::support::text::text_width;
 use crate::support::theme::get_theme;
 use std::any::Any;
 
@@ -74,12 +75,8 @@ impl Label {
 
 impl Element for Label {
     fn limits(&self, ctx: &BasicContext) -> ViewLimits {
-        // Estimate text size based on font size and character count
-        // In a real implementation, this would use proper text measurement
-        let estimated_width = self.text.len() as f32 * self.font_size * 0.6;
-        let estimated_height = self.font_size * 1.2;
-
-        ViewLimits::fixed(estimated_width, estimated_height)
+        let width = text_width(Some(&self.font), self.font_size, &self.text);
+        ViewLimits::fixed(width, self.font_size * 1.2)
     }
 
     fn stretch(&self) -> super::ViewStretch {
@@ -184,9 +181,8 @@ impl StaticText {
 
 impl Element for StaticText {
     fn limits(&self, ctx: &BasicContext) -> ViewLimits {
-        let estimated_width = self.text.len() as f32 * self.font_size * 0.6;
-        let estimated_height = self.font_size * 1.2;
-        ViewLimits::fixed(estimated_width, estimated_height)
+        let width = text_width(None, self.font_size, self.text);
+        ViewLimits::fixed(width, self.font_size * 1.2)
     }
 
     fn draw(&self, ctx: &Context) {

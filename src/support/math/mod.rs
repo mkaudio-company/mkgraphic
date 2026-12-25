@@ -17,9 +17,7 @@
 //! Scoped to the realistic vocabulary an LLM chat reply's LaTeX actually
 //! uses (fractions, super/subscripts, radicals, `\left`/`\right` growing
 //! delimiters, `\sum`/`\int`/etc. with limits, `\text{}`, Greek letters,
-//! common operators/relations) -- not full LaTeX. Full TeX Rule-20
-//! inter-atom spacing is also out of scope for now (see `ast::AtomClass`'s
-//! own doc comment).
+//! common operators/relations) -- not full LaTeX.
 
 pub mod ast;
 pub mod delimiter;

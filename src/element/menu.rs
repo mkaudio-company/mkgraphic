@@ -5,6 +5,7 @@ use super::{share, Element, ElementPtr, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
+use crate::support::text::text_width;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, MouseButton, MouseButtonKind};
 use std::any::Any;
@@ -302,14 +303,14 @@ impl Menu {
         let mut total_height = self.padding * 2.0;
 
         for item in &self.items {
-            let text_width = item.label.len() as f32 * theme.menu_font_size * 0.6;
+            let label_width = text_width(None, theme.menu_font_size, &item.label);
             let shortcut_width = item
                 .shortcut
                 .as_ref()
-                .map(|s| s.len() as f32 * theme.menu_font_size * 0.5 + 20.0)
+                .map(|s| text_width(None, theme.menu_font_size, s) + 20.0)
                 .unwrap_or(0.0);
 
-            let item_width = self.padding * 2.0 + 24.0 + text_width + shortcut_width + 8.0;
+            let item_width = self.padding * 2.0 + 24.0 + label_width + shortcut_width + 8.0;
             max_width = max_width.max(item_width);
             total_height += item.height();
         }
@@ -396,8 +397,7 @@ impl Menu {
         if let Some(ref shortcut) = item.shortcut {
             let shortcut_color = text_color.with_alpha(0.6);
             canvas.fill_style(shortcut_color);
-            let shortcut_x =
-                bounds.right - 8.0 - shortcut.len() as f32 * theme.menu_font_size * 0.5;
+            let shortcut_x = bounds.right - 8.0 - canvas.text_width(shortcut);
             canvas.fill_text(shortcut, Point::new(shortcut_x, y));
         }
 
@@ -481,32 +481,17 @@ impl Element for Menu {
         true
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
         if !self.is_visible() {
             return false;
         }
 
-        match status {
-            CursorTracking::Leaving => {
-                *self.hovered_index.write().unwrap() = None;
-            }
-            _ => {
-                let mut hovered = self.hovered_index.write().unwrap();
-                *hovered = None;
-
-                for (i, item) in self.items.iter().enumerate() {
-                    if !item.is_separator() {
-                        let bounds = self.item_bounds(ctx, i);
-                        if bounds.contains(p) {
-                            *hovered = Some(i);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        true
+        let hovered = match status {
+            CursorTracking::Leaving => None,
+            _ => (0..self.items.len())
+                .find(|&i| !self.items[i].is_separator() && self.item_bounds(ctx, i).contains(p)),
+        };
+        super::update(&self.hovered_index, hovered)
     }
 
     fn as_any(&self) -> &dyn Any {

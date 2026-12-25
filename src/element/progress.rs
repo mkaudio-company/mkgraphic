@@ -162,7 +162,7 @@ impl ProgressBar {
                 canvas.fill_style(self.text_color);
                 canvas.font_size(theme.label_font_size * 0.8);
 
-                let x = ctx.bounds.center().x - text.len() as f32 * theme.label_font_size * 0.2;
+                let x = ctx.bounds.center().x - canvas.text_width(&text) / 2.0;
                 let y = ctx.bounds.center().y + theme.label_font_size * 0.25;
                 canvas.fill_text(&text, Point::new(x, y));
             }
@@ -242,7 +242,7 @@ impl ProgressBar {
                 canvas.fill_style(self.text_color);
                 canvas.font_size(theme.label_font_size);
 
-                let x = center.x - text.len() as f32 * theme.label_font_size * 0.25;
+                let x = center.x - canvas.text_width(&text) / 2.0;
                 let y = center.y + theme.label_font_size * 0.35;
                 canvas.fill_text(&text, Point::new(x, y));
             }

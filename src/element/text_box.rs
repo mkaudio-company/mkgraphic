@@ -200,6 +200,24 @@ impl TextBox {
         )
     }
 
+    /// Returns the position in the text, in characters, closest to a point.
+    fn position_at(&self, ctx: &Context, p: Point) -> usize {
+        let mut canvas = ctx.canvas.borrow_mut();
+        canvas.font_size(self.font_size);
+
+        let text = self.display_text();
+        let top = ctx.bounds.top + self.padding;
+        let row = ((p.y - top) / self.line_height()).max(0.0) as usize;
+        let row = row.min(text.matches('\n').count());
+        let before: usize = text
+            .split('\n')
+            .take(row)
+            .map(|line| line.chars().count() + 1)
+            .sum();
+        let line = text.split('\n').nth(row).unwrap_or("");
+        before + canvas.text_position_at(line, p.x - ctx.bounds.left - self.padding)
+    }
+
     /// Returns the current selection, in characters, if there is one.
     fn selection(&self) -> Option<Range<usize>> {
         let start = (*self.selection_start.read().unwrap())?;
@@ -581,18 +599,21 @@ impl Element for TextBox {
         if btn.down {
             *self.state.write().unwrap() = TextBoxState::Focused;
 
-            // Set cursor position based on click location
-            let char_width = self.font_size * 0.6;
-            let char_count = self.char_count();
-
-            let rel_x = btn.pos.x - ctx.bounds.left - self.padding;
-            let pos = ((rel_x / char_width).round() as usize).min(char_count);
-
-            *self.cursor_pos.write().unwrap() = pos;
-            *self.selection_start.write().unwrap() = None;
+            let shift = btn.modifiers & crate::view::modifiers::SHIFT != 0;
+            self.move_cursor(self.position_at(ctx, btn.pos), shift);
         }
 
         true
+    }
+
+    fn drag(&mut self, ctx: &Context, btn: MouseButton) {
+        self.handle_drag(ctx, btn);
+    }
+
+    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
+        if *self.state.read().unwrap() == TextBoxState::Focused {
+            self.move_cursor(self.position_at(ctx, btn.pos), true);
+        }
     }
 
     fn key(&mut self, _ctx: &Context, k: KeyInfo) -> bool {
@@ -697,26 +718,15 @@ impl Element for TextBox {
         true
     }
 
-    fn cursor(&mut self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == TextBoxState::Focused {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        if *state == TextBoxState::Focused {
-            return true;
-        }
-
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *state = TextBoxState::Hover;
-            }
-            CursorTracking::Leaving => {
-                *state = TextBoxState::Idle;
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => TextBoxState::Hover,
+            CursorTracking::Leaving => TextBoxState::Idle,
+        };
+        super::update(&self.state, state)
     }
 }
 
@@ -740,6 +750,37 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_click_and_a_drag_select_what_is_under_the_cursor() {
+        use crate::support::canvas::Canvas;
+        use crate::support::point::Extent;
+        use crate::view::View;
+        use std::cell::RefCell;
+
+        let tb = TextBox::new().text("iiiiWWWW");
+        let view = View::new(Extent::new(300.0, 30.0));
+        let canvas = RefCell::new(Canvas::new(1, 1).unwrap());
+        let ctx = Context::new(&view, &canvas, view.bounds());
+        let at = |position: usize| {
+            let mut canvas = canvas.borrow_mut();
+            canvas.font_size(tb.font_size);
+            let x = canvas.text_width_to_position("iiiiWWWW", position);
+            MouseButton {
+                down: true,
+                click_count: 1,
+                button: MouseButtonKind::Left,
+                modifiers: 0,
+                pos: Point::new(tb.padding + x + 0.5, 10.0),
+            }
+        };
+
+        tb.handle_click(&ctx, at(4));
+        assert_eq!(*tb.cursor_pos.read().unwrap(), 4);
+        tb.handle_drag(&ctx, at(6));
+        assert_eq!(*tb.cursor_pos.read().unwrap(), 6);
+        assert_eq!(*tb.selection_start.read().unwrap(), Some(4));
+    }
 
     #[test]
     fn shift_enter_inserts_a_newline_without_firing_on_enter() {

@@ -22,10 +22,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev fontconfig fonts-dejavu-core fonts-noto-cjk
+          sudo apt-get install -y libxcb1-dev xvfb fontconfig fonts-dejavu-core fonts-noto-cjk
 
       - name: Run tests
+        if: runner.os != 'Linux'
         run: cargo test --workspace
+
+      # The tests of the window code need an X server.
+      - name: Run tests (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --workspace
 
       - name: Run clippy
         run: cargo clippy --workspace -- -D warnings

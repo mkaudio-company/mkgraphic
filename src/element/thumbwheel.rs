@@ -308,26 +308,15 @@ impl Element for Thumbwheel {
         true
     }
 
-    fn cursor(&mut self, ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == ThumbwheelState::Dragging {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        if *state == ThumbwheelState::Dragging {
-            return true;
-        }
-
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *state = ThumbwheelState::Hover;
-            }
-            CursorTracking::Leaving => {
-                *state = ThumbwheelState::Normal;
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => ThumbwheelState::Hover,
+            CursorTracking::Leaving => ThumbwheelState::Normal,
+        };
+        super::update(&self.state, state)
     }
 }
 

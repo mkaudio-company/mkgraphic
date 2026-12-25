@@ -6,6 +6,7 @@ use crate::support::canvas::CornerRadii;
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
+use crate::support::text::text_width;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, MouseButton};
 use std::any::Any;
@@ -128,9 +129,9 @@ impl BasicButton {
         canvas.font_size(theme.label_font_size);
 
         // Center the text
-        let text_width = self.label.len() as f32 * theme.label_font_size * 0.6;
+        let width = canvas.text_width(&self.label);
         let text_height = theme.label_font_size;
-        let x = ctx.bounds.left + (ctx.bounds.width() - text_width) / 2.0;
+        let x = ctx.bounds.left + (ctx.bounds.width() - width) / 2.0;
         let y = ctx.bounds.top + (ctx.bounds.height() - text_height) / 2.0 + text_height * 0.8;
 
         canvas.fill_text(&self.label, Point::new(x, y));
@@ -140,11 +141,11 @@ impl BasicButton {
 impl Element for BasicButton {
     fn limits(&self, ctx: &BasicContext) -> ViewLimits {
         let theme = get_theme();
-        let text_width = self.label.len() as f32 * theme.label_font_size * 0.6;
+        let label_width = text_width(None, theme.label_font_size, &self.label);
         let text_height = theme.label_font_size * 1.2;
 
         let margin = &theme.button_margin;
-        let width = text_width + margin.left + margin.right;
+        let width = label_width + margin.left + margin.right;
         let height = text_height + margin.top + margin.bottom;
 
         ViewLimits::fixed(width, height)
@@ -199,27 +200,15 @@ impl Element for BasicButton {
         true
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == ButtonState::Pressed {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                if *state != ButtonState::Pressed {
-                    *state = ButtonState::Hover;
-                }
-                // Would set cursor to hand
-            }
-            CursorTracking::Leaving => {
-                if *state != ButtonState::Pressed {
-                    *state = ButtonState::Normal;
-                }
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => ButtonState::Hover,
+            CursorTracking::Leaving => ButtonState::Normal,
+        };
+        super::update(&self.state, state)
     }
 }
 
@@ -280,6 +269,16 @@ impl Element for ToggleButton {
         }
     }
 
+    fn stretch(&self) -> super::ViewStretch {
+        self.inner.stretch()
+    }
+
+    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
+        self.inner
+            .hit_test(ctx, p, leaf, control)
+            .map(|_| self as &dyn Element)
+    }
+
     fn wants_control(&self) -> bool {
         self.inner.wants_control()
     }
@@ -316,8 +315,8 @@ impl Element for ToggleButton {
         true
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        self.inner.cursor(ctx, p, status)
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+        self.inner.handle_cursor(ctx, p, status)
     }
 
     fn enable(&mut self, state: bool) {

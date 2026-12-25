@@ -336,6 +336,15 @@ pub trait Element: Send + Sync + Any {
     ///
     /// Returns true if the event was handled.
     fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+        self.handle_cursor(ctx, p, status)
+    }
+
+    /// Handles cursor (mouse move) events (immutable version for use with Arc).
+    ///
+    /// Containers tell each child when the cursor enters it, moves within it
+    /// and leaves it. Returns true if the element looks different now and has
+    /// to be redrawn.
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, _status: CursorTracking) -> bool {
         false
     }
 
@@ -450,3 +459,11 @@ pub fn empty() -> Empty {
 pub use composite::{Composite, CompositeBase, Storage};
 pub use context::{BasicContext, Context};
 pub use proxy::{Proxy, ProxyBase};
+
+/// Stores a value that an element is drawn with. Returns whether it is new.
+pub(crate) fn update<T: PartialEq>(slot: &std::sync::RwLock<T>, value: T) -> bool {
+    let mut slot = slot.write().unwrap();
+    let changed = *slot != value;
+    *slot = value;
+    changed
+}

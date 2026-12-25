@@ -3,11 +3,14 @@
 //! This module provides the View abstraction which represents a drawable surface
 //! and handles user input events.
 
+use crate::element::context::{BasicContext, Context};
 use crate::element::{ElementPtr, ViewLimits};
 use crate::support::canvas::Canvas;
 use crate::support::point::{Extent, Point};
 use crate::support::rect::Rect;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// Mouse button kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -270,6 +273,7 @@ pub struct View {
     scale: f32,
     content: Option<ElementPtr>,
     is_focus: bool,
+    redraw_after: Cell<Option<Duration>>,
 }
 
 impl View {
@@ -281,7 +285,22 @@ impl View {
             scale: 1.0,
             content: None,
             is_focus: false,
+            redraw_after: Cell::new(None),
         }
+    }
+
+    /// Asks for the window to be redrawn after `delay`, for an element that
+    /// changes without any further event. Only has an effect while an element
+    /// handles an event.
+    pub fn request_redraw_after(&self, delay: Duration) {
+        let earlier = self.redraw_after.get().map_or(delay, |d| d.min(delay));
+        self.redraw_after.set(Some(earlier));
+    }
+
+    /// Returns the request made with
+    /// [`request_redraw_after`](Self::request_redraw_after), and forgets it.
+    pub(crate) fn take_redraw_request(&self) -> Option<Duration> {
+        self.redraw_after.take()
     }
 
     /// Returns the view bounds.
@@ -326,8 +345,12 @@ impl View {
 
     /// Returns the view limits based on content.
     pub fn limits(&self) -> ViewLimits {
-        // Would need to query content limits
-        ViewLimits::full()
+        self.content
+            .as_ref()
+            .zip(Canvas::new(1, 1))
+            .map_or(ViewLimits::full(), |(content, canvas)| {
+                content.limits(&BasicContext::new(self, &RefCell::new(canvas)))
+            })
     }
 
     /// Returns whether the view has focus.
@@ -346,39 +369,52 @@ impl View {
     }
 }
 
+impl View {
+    /// Passes an event to the content.
+    fn dispatch<R>(&self, f: impl FnOnce(&ElementPtr, &Context) -> R) -> Option<R> {
+        let content = self.content.as_ref()?;
+        let canvas = RefCell::new(Canvas::new(1, 1)?);
+        Some(f(content, &Context::new(self, &canvas, self.bounds)))
+    }
+}
+
 impl BaseView for View {
     fn draw(&mut self, canvas: &mut Canvas) {
-        // Draw content if present
         if let Some(content) = &self.content {
-            // Would create context and draw
+            crate::host::draw_content(canvas, content, self);
         }
     }
 
     fn click(&mut self, btn: MouseButton) {
-        // Dispatch to content
+        self.dispatch(|content, ctx| {
+            if btn.down {
+                content.clear_focus();
+            }
+            content.handle_click(ctx, btn)
+        });
     }
 
     fn drag(&mut self, btn: MouseButton) {
-        // Dispatch to content
+        self.dispatch(|content, ctx| content.handle_drag(ctx, btn));
     }
 
     fn cursor(&mut self, p: Point, status: CursorTracking) {
         self.cursor_pos = p;
-        // Dispatch to content
+        self.dispatch(|content, ctx| content.handle_cursor(ctx, p, status));
     }
 
     fn scroll(&mut self, dir: Point, p: Point) {
-        // Dispatch to content
+        self.dispatch(|content, ctx| content.handle_scroll(ctx, dir, p));
     }
 
     fn key(&mut self, k: KeyInfo) -> bool {
-        // Dispatch to content
-        false
+        self.dispatch(|content, ctx| content.handle_key(ctx, k))
+            .unwrap_or(false)
     }
 
     fn text(&mut self, info: TextInfo) -> bool {
-        // Dispatch to content
-        false
+        self.dispatch(|content, ctx| content.handle_text(ctx, info))
+            .unwrap_or(false)
     }
 
     fn begin_focus(&mut self) {
@@ -389,34 +425,30 @@ impl BaseView for View {
         self.is_focus = false;
     }
 
-    fn track_drop(&mut self, info: &DropInfo, status: CursorTracking) {
-        // Dispatch to content
-    }
+    // Elements only take drops through `&mut self`, which shared content does
+    // not allow.
+    fn track_drop(&mut self, _info: &DropInfo, _status: CursorTracking) {}
 
-    fn drop(&mut self, info: &DropInfo) -> bool {
-        // Dispatch to content
+    fn drop(&mut self, _info: &DropInfo) -> bool {
         false
     }
 
-    fn poll(&mut self) {
-        // Process any pending async tasks
-    }
+    fn poll(&mut self) {}
 }
 
 /// Gets the clipboard contents.
 pub fn clipboard() -> String {
-    // Platform-specific implementation
-    String::new()
+    crate::host::get_clipboard()
 }
 
 /// Sets the clipboard contents.
 pub fn set_clipboard(text: &str) {
-    // Platform-specific implementation
+    crate::host::set_clipboard(text);
 }
 
 /// Sets the cursor type.
 pub fn set_cursor(cursor: CursorType) {
-    // Platform-specific implementation
+    crate::host::set_cursor(cursor);
 }
 
 /// Returns the scroll direction preference (1.0 or -1.0).

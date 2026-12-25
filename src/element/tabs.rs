@@ -1,10 +1,12 @@
 //! Tab element for switching between views.
 
+use super::composite::Hover;
 use super::context::{BasicContext, Context};
 use super::{share, Element, ElementPtr, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
+use crate::support::text::text_width;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, KeyInfo, MouseButton, MouseButtonKind, TextInfo};
 use std::any::Any;
@@ -81,6 +83,7 @@ pub struct TabBar {
     active_index: RwLock<usize>,
     hovered_index: RwLock<Option<usize>>,
     hovered_close: RwLock<Option<usize>>,
+    content_hover: Hover,
     position: TabPosition,
     active_color: Color,
     inactive_color: Color,
@@ -104,6 +107,7 @@ impl TabBar {
             active_index: RwLock::new(0),
             hovered_index: RwLock::new(None),
             hovered_close: RwLock::new(None),
+            content_hover: Hover::default(),
             position: TabPosition::Top,
             active_color: theme.active_tab_color,
             inactive_color: theme.inactive_tab_color,
@@ -277,7 +281,7 @@ impl TabBar {
             TabPosition::Top | TabPosition::Bottom => {
                 let mut x = bar.left;
                 for (i, tab) in tabs.iter().enumerate() {
-                    let width = tab.label.len() as f32 * theme.label_font_size * 0.6
+                    let width = text_width(None, theme.label_font_size, &tab.label)
                         + self.tab_padding * 2.0
                         + if tab.closable {
                             self.close_button_size + self.tab_padding * 0.5
@@ -647,33 +651,29 @@ impl Element for TabBar {
         }
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        match status {
-            CursorTracking::Leaving => {
-                *self.hovered_index.write().unwrap() = None;
-                *self.hovered_close.write().unwrap() = None;
-            }
-            _ => {
-                let mut hovered = self.hovered_index.write().unwrap();
-                let mut hovered_close = self.hovered_close.write().unwrap();
-                *hovered = None;
-                *hovered_close = None;
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+        let tabs = self.tabs.read().unwrap();
+        let leaving = matches!(status, CursorTracking::Leaving);
+        let hovered = (0..tabs.len())
+            .filter(|_| !leaving)
+            .find(|&i| self.tab_rect(ctx, &tabs, i).contains(p));
+        let close = hovered.filter(|&i| {
+            let rect = self.tab_rect(ctx, &tabs, i);
+            self.close_rect(&tabs, i, rect).contains(p)
+        });
+        let changed =
+            super::update(&self.hovered_index, hovered) | super::update(&self.hovered_close, close);
 
-                let tabs = self.tabs.read().unwrap();
-                for i in 0..tabs.len() {
-                    let rect = self.tab_rect(ctx, &tabs, i);
-                    if rect.contains(p) {
-                        *hovered = Some(i);
-                        if self.close_rect(&tabs, i, rect).contains(p) {
-                            *hovered_close = Some(i);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        true
+        let active = *self.active_index.read().unwrap();
+        let content = tabs.get(active).and_then(|tab| tab.content.as_ref());
+        let rect = self.content_rect(ctx);
+        let content_changed = content.is_some_and(|content| {
+            self.content_hover
+                .track(rect.contains(p), status, |status| {
+                    content.handle_cursor(&ctx.with_bounds(rect), p, status)
+                })
+        });
+        changed || content_changed
     }
 
     fn as_any(&self) -> &dyn Any {

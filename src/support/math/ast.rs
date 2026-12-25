@@ -9,11 +9,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum MathNode {
     /// A single glyph -- a letter, digit, or looked-up symbol (Greek,
-    /// operator, relation). `class` drives spacing decisions; full
-    /// TeX Rule-20 inter-atom spacing is out of scope for now (see this
-    /// module's own simplification note on [`AtomClass`]), but the class
-    /// is threaded through from the start so that can be added later
-    /// without an AST change.
+    /// operator, relation). `class` decides how much space is around it.
     Symbol { glyph: char, class: AtomClass },
     /// A sequence of atoms laid out left to right, e.g. `x+1`.
     Row(Vec<MathNode>),
@@ -53,14 +49,8 @@ pub enum MathNode {
     },
 }
 
-/// TeX's atom classification (TeXbook ch. 17) -- carried per [`MathNode::
-/// Symbol`] for future inter-atom spacing (Rule 20's 8x8 spacing-class
-/// matrix). **Not yet used for spacing** -- `layout::layout_row` inserts
-/// one fixed small gap between every pair of adjacent atoms regardless of
-/// class, a deliberate v1 simplification (documented here so it isn't
-/// mistaken for an oversight), since getting the *shapes* right
-/// (fractions/radicals/scripts/delimiters/limits) matters far more than
-/// spacing nuance for legibility of an LLM's math output.
+/// TeX's atom classification (TeXbook ch. 17), which decides how much space is
+/// between adjacent atoms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtomClass {
     /// Ordinary: letters, digits, most symbols.

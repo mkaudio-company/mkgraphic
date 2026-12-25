@@ -87,6 +87,8 @@ pub struct CodeEditor {
     /// back to a first-visible-line-plus-pixel-remainder for smooth,
     /// not line-snapped, scrolling).
     scroll_offset: RwLock<Point>,
+    /// Height of the visible text when it was last drawn.
+    drawn_height: RwLock<Option<f32>>,
     /// Width of the widest line in the buffer, in points -- the horizontal
     /// scrollbar's extent. Only recomputed when `content_width_dirty` is
     /// set (by `reparse`, i.e. once per edit) rather than every `draw` --
@@ -186,6 +188,7 @@ impl CodeEditor {
             cursor: RwLock::new(CursorPos::default()),
             selection_anchor: RwLock::new(None),
             scroll_offset: RwLock::new(Point::zero()),
+            drawn_height: RwLock::new(None),
             content_width: RwLock::new(0.0),
             content_width_dirty: RwLock::new(true),
             state: RwLock::new(EditorState::Idle),
@@ -451,15 +454,12 @@ impl CodeEditor {
         self.scroll_to_bottom();
     }
 
-    /// Scrolls to the last line. Uses the editor's own configured height
-    /// as an approximation of the actual rendered viewport height (exact
-    /// only when no horizontal scrollbar is showing to shave a few points
-    /// off it) since no `Context` is available outside of draw/event
-    /// handling -- close enough to reliably reveal the last few lines.
+    /// Scrolls to the last line. Goes by the height that the text had when it
+    /// was last drawn, or before that by the configured height of the editor.
     pub fn scroll_to_bottom(&self) {
-        let content_height = self.content_height();
-        let viewport_height = *self.height.read().unwrap();
-        let max_y = (content_height - viewport_height).max(0.0);
+        let drawn = *self.drawn_height.read().unwrap();
+        let viewport_height = drawn.unwrap_or(*self.height.read().unwrap());
+        let max_y = (self.content_height() - viewport_height).max(0.0);
         self.scroll_offset.write().unwrap().y = max_y;
     }
 
@@ -1378,6 +1378,7 @@ impl Element for CodeEditor {
             *self.content_width.write().unwrap() = self.measure_content_width(ctx);
             *self.content_width_dirty.write().unwrap() = false;
         }
+        *self.drawn_height.write().unwrap() = Some(self.text_viewport(ctx).height());
         let (first, visible, line_offset) = self.visible_line_window(ctx);
         self.draw_selection_and_text(ctx, first, visible, line_offset);
         self.draw_gutter(ctx, first, visible, line_offset);
@@ -1556,19 +1557,15 @@ impl Element for CodeEditor {
         }
     }
 
-    fn cursor(&mut self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == EditorState::Focused {
             return false;
         }
-        let mut state = self.state.write().unwrap();
-        if *state == EditorState::Focused {
-            return true;
-        }
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => *state = EditorState::Hover,
-            CursorTracking::Leaving => *state = EditorState::Idle,
-        }
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => EditorState::Hover,
+            CursorTracking::Leaving => EditorState::Idle,
+        };
+        super::update(&self.state, state)
     }
 
     fn handle_scroll(&self, ctx: &Context, dir: Point, _p: Point) -> bool {

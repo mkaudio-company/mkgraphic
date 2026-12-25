@@ -157,14 +157,8 @@ impl Element for Splitter {
         }
     }
 
-    fn cursor(&mut self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *self.hovering.write().unwrap() = true
-            }
-            CursorTracking::Leaving => *self.hovering.write().unwrap() = false,
-        }
-        true
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        super::update(&self.hovering, !matches!(status, CursorTracking::Leaving))
     }
 
     fn as_any(&self) -> &dyn Any {

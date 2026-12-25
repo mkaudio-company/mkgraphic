@@ -13,41 +13,92 @@ mod windows;
 mod linux;
 
 #[cfg(target_os = "macos")]
-pub use macos::{choose_file_to_open, choose_file_to_save, choose_folder, MacOSApp, MacOSWindow};
+use self::macos as platform;
 #[cfg(target_os = "macos")]
-use macos::{get_clipboard as platform_get_clipboard, set_clipboard as platform_set_clipboard};
+pub use macos::{choose_file_to_open, choose_file_to_save, choose_folder, MacOSApp, MacOSWindow};
 
 #[cfg(target_os = "windows")]
-use self::windows::{
-    get_clipboard as platform_get_clipboard, set_clipboard as platform_set_clipboard,
-};
+use self::windows as platform;
 #[cfg(target_os = "windows")]
 pub use self::windows::{WindowsApp, WindowsTimer, WindowsWindow};
 
 #[cfg(target_os = "linux")]
+use self::linux as platform;
+#[cfg(target_os = "linux")]
 pub use self::linux::{LinuxApp, LinuxTimer, LinuxWindow};
 
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+use std::cell::Cell;
 use std::cell::RefCell;
+use std::time::Duration;
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+use std::time::Instant;
 
 use crate::element::context::Context;
 use crate::element::ElementPtr;
 use crate::support::canvas::Canvas;
 use crate::support::color::Color;
 use crate::support::point::Extent;
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+use crate::support::point::Point;
 use crate::support::rect::Rect;
-use crate::view::View;
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+use crate::view::MouseButtonKind;
+use crate::view::{CursorType, View};
 
 #[cfg(target_os = "macos")]
 use objc2_foundation::MainThreadMarker;
 
-/// Calls `f` with a context for passing an event to the content of a window.
+/// The time and distance (in points) within which clicks count as one
+/// multiple click.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+const MULTI_CLICK: (Duration, f32) = (Duration::from_millis(500), 4.0);
+
+/// Counts double and triple clicks, for systems that don't.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+#[derive(Default)]
+struct ClickCounter(Cell<Option<(Instant, Point, MouseButtonKind, i32)>>);
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+impl ClickCounter {
+    /// Returns the number of clicks for a button that was pressed (`down`) or
+    /// released at `pos`.
+    fn count(&self, button: MouseButtonKind, down: bool, pos: Point, now: Instant) -> i32 {
+        let last = self.0.get().filter(|last| last.2 == button);
+        if !down {
+            return last.map_or(1, |last| last.3);
+        }
+        let count = match last {
+            Some((time, p, _, count))
+                if now.duration_since(time) <= MULTI_CLICK.0
+                    && (p.x - pos.x).abs().max((p.y - pos.y).abs()) <= MULTI_CLICK.1 =>
+            {
+                count + 1
+            }
+            _ => 1,
+        };
+        self.0.set(Some((now, pos, button, count)));
+        count
+    }
+}
+
+/// Passes an event to the content of a window with the given size in points.
 ///
-/// Elements need a canvas to measure text, but don't draw with it here.
-fn with_event_context<R>(size: Extent, f: impl FnOnce(&Context) -> R) -> Option<R> {
+/// Returns the result of `f`, and after what time an element wants to be
+/// redrawn even if nothing else happens. The content is not borrowed during
+/// the call, since it may well set another one.
+fn dispatch<R>(
+    content: &RefCell<Option<ElementPtr>>,
+    size: Extent,
+    f: impl FnOnce(&ElementPtr, &Context) -> R,
+) -> Option<(R, Option<Duration>)> {
+    let content = content.borrow().clone()?;
+    // Elements need a canvas to measure text, but don't draw with it here.
     let canvas = RefCell::new(Canvas::new(1, 1)?);
     let view = View::new(size);
     let bounds = Rect::new(0.0, 0.0, size.x, size.y);
-    Some(f(&Context::new(&view, &canvas, bounds)))
+    let result = f(&content, &Context::new(&view, &canvas, bounds));
+    Some((result, view.take_redraw_request()))
 }
 
 /// Draws the content of a window with the given size in points, at `scale`
@@ -62,17 +113,24 @@ fn render_content(canvas: &mut Canvas, content: Option<&ElementPtr>, size: Exten
     canvas.reset_transform();
     canvas.scale(scale, scale);
 
-    let (Some(content), Some(placeholder)) = (content, Canvas::new(1, 1)) else {
+    let Some(content) = content else {
         return;
     };
     let mut view = View::new(size);
     view.set_scale(scale);
+    draw_content(canvas, content, &view);
+}
+
+/// Draws `content` over what is on the canvas, in the bounds of `view`.
+pub(crate) fn draw_content(canvas: &mut Canvas, content: &ElementPtr, view: &View) {
+    let Some(placeholder) = Canvas::new(1, 1) else {
+        return;
+    };
 
     // The context needs the canvas in a RefCell: take it out, draw, then put
     // it back.
     let canvas_cell = RefCell::new(std::mem::replace(canvas, placeholder));
-    let bounds = Rect::new(0.0, 0.0, size.x, size.y);
-    let ctx = Context::new(&view, &canvas_cell, bounds);
+    let ctx = Context::new(view, &canvas_cell, view.bounds());
 
     // Draw the content element, then every overlay (an expanded dropdown
     // popup, etc.) in a genuinely separate second pass over the *whole* tree
@@ -86,30 +144,38 @@ fn render_content(canvas: &mut Canvas, content: Option<&ElementPtr>, size: Exten
 }
 
 /// Reads the system clipboard's plain-text contents, or an empty string
-/// if it holds none (empty, or a non-text item). Linux has no clipboard
-/// backend wired up yet, so this always returns empty there.
+/// if it holds none (empty, or a non-text item).
+///
+/// On Linux, this needs an [`App`] on the current thread.
 pub fn get_clipboard() -> String {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
-        platform_get_clipboard()
+        platform::get_clipboard()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         String::new()
     }
 }
 
 /// Writes `text` to the system clipboard, replacing its previous
-/// contents. Linux has no clipboard backend yet and silently does nothing.
+/// contents.
+///
+/// On Linux, this needs an [`App`] on the current thread, and programs can
+/// only paste the text for as long as that runs.
 pub fn set_clipboard(text: &str) {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        platform_set_clipboard(text);
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = text;
-    }
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    platform::set_clipboard(text);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let _ = text;
+}
+
+/// Sets the shape of the mouse cursor.
+pub fn set_cursor(cursor: CursorType) {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    platform::set_cursor(cursor);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let _ = cursor;
 }
 
 /// Window position.
@@ -286,9 +352,19 @@ impl Window {
             })
         };
         #[cfg(target_os = "windows")]
-        let windows_window = WindowsWindow::new(&builder.title, builder.size);
+        let windows_window =
+            WindowsWindow::new_with_style(&builder.title, builder.size, builder.style).inspect(
+                |window| {
+                    window.set_size_limits(builder.min_size, builder.max_size);
+                    window.set_position(builder.position);
+                },
+            );
         #[cfg(target_os = "linux")]
-        let linux_window = LinuxWindow::new(&builder.title, builder.size);
+        let linux_window = LinuxWindow::new_with_style(&builder.title, builder.size, builder.style)
+            .inspect(|window| {
+                window.set_size_limits(builder.min_size, builder.max_size);
+                window.set_position(builder.position);
+            });
 
         Self {
             title: builder.title,
@@ -358,11 +434,19 @@ impl Window {
 
     /// Sets the position of the top left corner of the window on the screen.
     ///
-    /// macOS-only for now, elsewhere the window manager places the window.
+    /// Under Wayland, the compositor may place it elsewhere.
     pub fn set_position(&mut self, pos: WindowPosition) {
         self.position = pos;
         #[cfg(target_os = "macos")]
         if let Some(ref win) = self.macos_window {
+            win.set_position(pos);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref win) = self.windows_window {
+            win.set_position(pos);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref win) = self.linux_window {
             win.set_position(pos);
         }
     }
@@ -394,15 +478,22 @@ impl Window {
         }
     }
 
-    /// Calls `callback` whenever this window becomes the key (frontmost)
-    /// window. macOS-only for now (a silent no-op elsewhere) -- see
-    /// `MacOSWindow::on_focus`.
+    /// Calls `callback` whenever this window becomes the active one, which
+    /// gets the keyboard input. Replaces the previous callback.
     pub fn on_focus(&self, callback: impl Fn() + 'static) {
         #[cfg(target_os = "macos")]
         if let Some(ref win) = self.macos_window {
             win.on_focus(callback);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        if let Some(ref win) = self.windows_window {
+            win.on_focus(callback);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref win) = self.linux_window {
+            win.on_focus(callback);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let _ = callback;
     }
 
@@ -838,3 +929,28 @@ pub enum PlatformError {
 
 /// Result type for platform operations.
 pub type PlatformResult<T> = Result<T, PlatformError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_clicks_in_quick_succession_at_the_same_place() {
+        let counter = ClickCounter::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let p = Point::new(10.0, 10.0);
+        let left = MouseButtonKind::Left;
+
+        assert_eq!(counter.count(left, true, p, at(0)), 1);
+        assert_eq!(counter.count(left, false, p, at(50)), 1);
+        assert_eq!(counter.count(left, true, p, at(200)), 2);
+        assert_eq!(counter.count(left, false, p, at(250)), 2);
+        assert_eq!(
+            counter.count(left, true, Point::new(30.0, 10.0), at(300)),
+            1
+        );
+        assert_eq!(counter.count(left, true, p, at(2000)), 1);
+        assert_eq!(counter.count(MouseButtonKind::Right, true, p, at(2010)), 1);
+    }
+}

@@ -5,6 +5,7 @@ use super::{Element, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
+use crate::support::text::text_width;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, MouseButton, MouseButtonKind};
 use std::any::Any;
@@ -211,7 +212,7 @@ impl Element for Checkbox {
         let text_width = if self.label.is_empty() {
             0.0
         } else {
-            self.label.len() as f32 * theme.label_font_size * 0.6 + 8.0
+            text_width(None, theme.label_font_size, &self.label) + 8.0
         };
         let width = self.box_size + text_width;
         let height = self.box_size.max(theme.label_font_size * 1.2);
@@ -275,26 +276,15 @@ impl Element for Checkbox {
         true
     }
 
-    fn cursor(&mut self, ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        if !*self.enabled.read().unwrap() {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !*self.enabled.read().unwrap() || *self.state.read().unwrap() == CheckboxState::Pressed {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        if *state == CheckboxState::Pressed {
-            return true;
-        }
-
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *state = CheckboxState::Hover;
-            }
-            CursorTracking::Leaving => {
-                *state = CheckboxState::Normal;
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => CheckboxState::Hover,
+            CursorTracking::Leaving => CheckboxState::Normal,
+        };
+        super::update(&self.state, state)
     }
 
     fn enable(&mut self, state: bool) {
@@ -516,7 +506,7 @@ impl Element for RadioButton {
         let text_width = if self.label.is_empty() {
             0.0
         } else {
-            self.label.len() as f32 * theme.label_font_size * 0.6 + 8.0
+            text_width(None, theme.label_font_size, &self.label) + 8.0
         };
         let width = self.circle_size + text_width;
         let height = self.circle_size.max(theme.label_font_size * 1.2);
@@ -567,26 +557,15 @@ impl Element for RadioButton {
         true
     }
 
-    fn cursor(&mut self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == CheckboxState::Pressed {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        if *state == CheckboxState::Pressed {
-            return true;
-        }
-
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *state = CheckboxState::Hover;
-            }
-            CursorTracking::Leaving => {
-                *state = CheckboxState::Normal;
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => CheckboxState::Hover,
+            CursorTracking::Leaving => CheckboxState::Normal,
+        };
+        super::update(&self.state, state)
     }
 }
 

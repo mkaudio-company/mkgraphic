@@ -306,8 +306,11 @@ Elements can receive keyboard focus through the focus system:
 | Platform | Backend | Status |
 |----------|---------|--------|
 | macOS | Cocoa/AppKit via objc2 | Working |
-| Windows | Win32 API | Basic (window position, style and size limits are ignored) |
-| Linux | X11 via x11rb | Basic (no clipboard; window position, style and size limits are ignored) |
+| Windows | Win32 API | Working |
+| Linux | X11 via x11rb | Working (no dead keys or input methods) |
+
+macOS is the main platform. The window code of the others is only covered by the
+automated tests.
 
 ## Examples
 
@@ -386,6 +389,23 @@ releases - it's what lets the MSI upgrade a previous install instead of
 conflicting with it.
 
 ## Changelog
+
+### Unreleased
+
+Fixed:
+- No platform passed on mouse movement, so tooltips never appeared and nothing was highlighted under the cursor. Elements get it through the new `Element::handle_cursor`. If you override `cursor`, override that instead.
+- `Tooltip` waits for its delay, is drawn above everything else, stays within the window, and passes on all events to its content.
+- Elements measure their text instead of estimating it, so sizes differ slightly. A click in a `TextBox` finds the right character and line, and dragging selects text.
+- `ToggleButton` can be clicked inside of a tile. The content of a `Floating` gets drags, keys, text and scrolling.
+- A font set by one element no longer leaks into the next one.
+- `Composite::at_mut` returns the element, unless it is shared. `CodeEditor::scroll_to_bottom` goes by the real height.
+- `View` draws its content and passes on events, and `view::clipboard`, `view::set_clipboard` and `view::set_cursor` work.
+- Math: symbols have the height and depth of their own shape, and the space between them follows TeX's rules.
+- Windows: position, style, size limits and `on_focus` work, and `size` is that of the content, in points. Drags continue outside of the window. Horizontal scrolling, double clicks and characters such as emoji work. An element may close its own window.
+- Linux: position, style, size limits, `on_focus` and the clipboard work, and windows are scaled on HiDPI screens. Text follows the keyboard layout. Closing a window no longer ends the whole app.
+
+Added:
+- `View::request_redraw_after`, `Canvas::ink_extent` and `Canvas::text_position_at`.
 
 ### 0.5.0
 

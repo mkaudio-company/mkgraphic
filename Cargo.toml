@@ -53,6 +53,7 @@ block2 = "0.5"
 windows = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
@@ -69,7 +70,9 @@ windows = { version = "0.52", features = [
 ]}
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "resource_manager"] }
+# The characters that the symbols on the keys stand for.
+xkeysym = "0.2"
 # For poll(2) on the X connection's socket, so the event loop can wake up
 # for scheduled timers as well as X events (see App::schedule_timer).
 libc = "0.2"

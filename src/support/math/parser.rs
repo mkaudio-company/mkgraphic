@@ -365,7 +365,7 @@ impl<'a> Parser<'a> {
 
 fn symbol_for_char(c: char) -> MathNode {
     let class = match c {
-        '+' | '-' | '*' | '/' => AtomClass::Bin,
+        '+' | '-' | '*' => AtomClass::Bin,
         '=' | '<' | '>' => AtomClass::Rel,
         '(' | '[' => AtomClass::Open,
         ')' | ']' => AtomClass::Close,

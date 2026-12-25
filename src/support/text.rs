@@ -51,6 +51,8 @@ struct Cache {
     shaped_count: usize,
     outlines: HashMap<(fontdb::ID, u16), Option<Arc<tiny_skia::Path>>>,
     metrics: HashMap<fontdb::ID, Option<FaceMetrics>>,
+    /// Primary faces of the fonts that [`text_width`] was called with.
+    primary: HashMap<Option<Font>, Option<fontdb::ID>>,
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -331,6 +333,55 @@ pub(super) fn face_metrics(font_db: &FontDatabase, face_id: fontdb::ID) -> Optio
     });
     cache().lock().unwrap().metrics.insert(face_id, metrics);
     metrics
+}
+
+/// Returns the width of `text`, in the font of `font`, or in the default font
+/// of a canvas. For elements that have to know their size without a canvas.
+pub(crate) fn text_width(font: Option<&Font>, size: f32, text: &str) -> f32 {
+    let font_db = FontDatabase::system();
+    let cached = cache().lock().unwrap().primary.get(&font.cloned()).copied();
+    let face = cached.unwrap_or_else(|| {
+        let face = primary_face(font_db, font);
+        let primary = &mut cache().lock().unwrap().primary;
+        primary.insert(font.cloned(), face);
+        face
+    });
+    face_text_width(face, text) * size
+}
+
+/// Returns the width of `text`, in units of the font size. Estimates it if
+/// there is no font.
+pub(super) fn face_text_width(face: Option<fontdb::ID>, text: &str) -> f32 {
+    face.and_then(|face| shape(FontDatabase::system(), face, text).width)
+        .filter(|&width| width != 0.0)
+        .unwrap_or_else(|| text.chars().count() as f32 * 0.6)
+}
+
+/// Extent of the drawn shapes of a text above and below its baseline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Ink {
+    pub above: f32,
+    pub below: f32,
+}
+
+/// Returns how far the glyphs of `text` reach, in units of the font size, or
+/// `None` if there is nothing to see. `below` is negative if all of the text
+/// is above the baseline.
+pub(super) fn ink(font_db: &FontDatabase, primary: fontdb::ID, text: &str) -> Option<Ink> {
+    shape(font_db, primary, text)
+        .glyphs
+        .iter()
+        .filter_map(|glyph| {
+            let bounds = outline(font_db, glyph)?.bounds();
+            Some(Ink {
+                above: glyph.y - bounds.top(),
+                below: bounds.bottom() - glyph.y,
+            })
+        })
+        .reduce(|a, b| Ink {
+            above: a.above.max(b.above),
+            below: a.below.max(b.below),
+        })
 }
 
 /// Returns the byte index of the character at `position`, or the length of the
