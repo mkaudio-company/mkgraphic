@@ -1,12 +1,13 @@
 //! Floating/draggable element.
 
+use super::composite::Hover;
 use super::context::{BasicContext, Context};
 use super::{share, Element, ElementPtr, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
 use crate::support::theme::get_theme;
-use crate::view::{MouseButton, MouseButtonKind};
+use crate::view::{CursorTracking, KeyInfo, MouseButton, MouseButtonKind, TextInfo};
 use std::any::Any;
 use std::sync::RwLock;
 
@@ -17,6 +18,7 @@ pub struct Floating {
     size: RwLock<Point>,
     dragging: RwLock<bool>,
     drag_offset: RwLock<Point>,
+    hover: Hover,
     background_color: Color,
     border_color: Color,
     corner_radius: f32,
@@ -35,6 +37,7 @@ impl Floating {
             size: RwLock::new(Point::new(200.0, 150.0)),
             dragging: RwLock::new(false),
             drag_offset: RwLock::new(Point::zero()),
+            hover: Hover::default(),
             background_color: theme.element_background_color,
             border_color: theme.frame_color,
             corner_radius: 8.0,
@@ -109,6 +112,15 @@ impl Floating {
         let pos = *self.position.read().unwrap();
         let size = *self.size.read().unwrap();
         Rect::new(pos.x, pos.y, pos.x + size.x, pos.y + size.y)
+    }
+}
+
+impl Floating {
+    /// Returns the content with its context, unless it is hidden.
+    fn visible_content<'a>(&self, ctx: &Context<'a>) -> Option<(&ElementPtr, Context<'a>)> {
+        let content = self.content.as_ref().filter(|_| self.is_visible())?;
+        let bounds = self.floating_bounds().inset(8.0, 8.0);
+        Some((content, ctx.with_bounds(bounds)))
     }
 }
 
@@ -256,12 +268,44 @@ impl Element for Floating {
         self.handle_drag(ctx, btn);
     }
 
-    fn handle_drag(&self, _ctx: &Context, btn: MouseButton) {
+    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
         if *self.dragging.read().unwrap() {
             let offset = *self.drag_offset.read().unwrap();
             *self.position.write().unwrap() =
                 Point::new(btn.pos.x - offset.x, btn.pos.y - offset.y);
+        } else if let Some((content, ctx)) = self.visible_content(ctx) {
+            content.handle_drag(&ctx, btn);
         }
+    }
+
+    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
+        self.visible_content(ctx)
+            .is_some_and(|(content, ctx)| content.handle_key(&ctx, k))
+    }
+
+    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
+        self.visible_content(ctx)
+            .is_some_and(|(content, ctx)| content.handle_text(&ctx, info))
+    }
+
+    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
+        self.visible_content(ctx).is_some_and(|(content, ctx)| {
+            ctx.bounds.contains(p) && content.handle_scroll(&ctx, dir, p)
+        })
+    }
+
+    fn clear_focus(&self) {
+        if let Some(ref content) = self.content {
+            content.clear_focus();
+        }
+    }
+
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+        self.visible_content(ctx).is_some_and(|(content, ctx)| {
+            self.hover.track(ctx.bounds.contains(p), status, |status| {
+                content.handle_cursor(&ctx, p, status)
+            })
+        })
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -1,12 +1,13 @@
 //! Scrollable/scroll view element.
 
+use super::composite::Hover;
 use super::context::{BasicContext, Context};
 use super::{share, Element, ElementPtr, ViewLimits, ViewStretch};
 use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
 use crate::support::theme::get_theme;
-use crate::view::{MouseButton, MouseButtonKind};
+use crate::view::{CursorTracking, MouseButton, MouseButtonKind};
 use std::any::Any;
 use std::sync::RwLock;
 
@@ -42,6 +43,7 @@ pub struct ScrollView {
     height: f32,
     dragging_v: RwLock<bool>,
     dragging_h: RwLock<bool>,
+    hover: Hover,
     drag_start: RwLock<Point>,
     drag_start_scroll: RwLock<Point>,
 }
@@ -64,6 +66,7 @@ impl ScrollView {
             height: 200.0,
             dragging_v: RwLock::new(false),
             dragging_h: RwLock::new(false),
+            hover: Hover::default(),
             drag_start: RwLock::new(Point::zero()),
             drag_start_scroll: RwLock::new(Point::zero()),
         }
@@ -597,6 +600,20 @@ impl Element for ScrollView {
         let new_scroll = Point::new(current.x - dir.x * 20.0, current.y - dir.y * 20.0);
         self.set_scroll(new_scroll);
         true
+    }
+
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+        let Some(ref content) = self.content else {
+            return false;
+        };
+        let viewport = self.viewport_rect(ctx);
+        let scroll = *self.scroll_offset.read().unwrap();
+        let size = *self.content_size.read().unwrap();
+        let origin = Point::new(viewport.left - scroll.x, viewport.top - scroll.y);
+        let bounds = Rect::from_origin_size(origin, size.into());
+        self.hover.track(viewport.contains(p), status, |status| {
+            content.handle_cursor(&ctx.with_bounds(bounds), p, status)
+        })
     }
 
     fn as_any(&self) -> &dyn Any {

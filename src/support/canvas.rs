@@ -893,12 +893,37 @@ impl Canvas {
 
     /// Returns the width of the given text in pixels.
     pub fn text_width(&self, text: &str) -> f32 {
-        self.primary_face()
-            .and_then(|face| text::shape(FontDatabase::system(), face, text).width)
-            .filter(|&width| width != 0.0)
-            // Fallback: estimate width
-            .unwrap_or_else(|| text.chars().count() as f32 * 0.6)
-            * self.state.font_size
+        text::face_text_width(self.primary_face(), text) * self.state.font_size
+    }
+
+    /// Returns how far the glyphs of `text` reach above and below the
+    /// baseline, or `None` if there is nothing to see. Unlike
+    /// [`font_metrics`](Self::font_metrics), this depends on the glyphs: an
+    /// `x` is lower than an `h`, and has nothing below the baseline.
+    pub fn ink_extent(&self, text: &str) -> Option<(f32, f32)> {
+        let ink = text::ink(FontDatabase::system(), self.primary_face()?, text)?;
+        let size = self.state.font_size;
+        Some((ink.above * size, ink.below * size))
+    }
+
+    /// Returns the position in `text`, in characters, closest to `x`, which
+    /// is relative to the start of the text. The opposite of
+    /// [`text_width_to_position`](Self::text_width_to_position).
+    pub fn text_position_at(&self, text: &str, x: f32) -> usize {
+        // The widths grow with the position, so this can be a binary search.
+        let count = text.chars().count();
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = (low + high) / 2;
+            let left = self.text_width_to_position(text, middle);
+            let right = self.text_width_to_position(text, middle + 1);
+            if x < (left + right) / 2.0 {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
     }
 
     /// Returns the width of a substring (for cursor positioning).

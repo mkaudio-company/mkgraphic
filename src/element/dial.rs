@@ -400,26 +400,15 @@ impl Element for Dial {
         }
     }
 
-    fn cursor(&mut self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == DialState::Dragging {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        if *state == DialState::Dragging {
-            return true;
-        }
-
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *state = DialState::Hover;
-            }
-            CursorTracking::Leaving => {
-                *state = DialState::Normal;
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => DialState::Hover,
+            CursorTracking::Leaving => DialState::Normal,
+        };
+        super::update(&self.state, state)
     }
 
     fn enable(&mut self, state: bool) {

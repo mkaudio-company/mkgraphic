@@ -80,6 +80,16 @@ macro_rules! forward_to_subject {
             self.subject.handle_scroll(ctx, dir, p)
         }
 
+        fn handle_cursor(
+            &self,
+            ctx: &Context,
+            p: $crate::support::point::Point,
+            status: $crate::view::CursorTracking,
+        ) -> bool {
+            $(let ctx = &ctx.with_bounds($bounds(self, ctx));)?
+            self.subject.handle_cursor(ctx, p, status)
+        }
+
         fn is_enabled(&self) -> bool {
             self.subject.is_enabled()
         }

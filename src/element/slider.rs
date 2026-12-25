@@ -353,26 +353,15 @@ impl Element for Slider {
         }
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == SliderState::Dragging {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        if *state == SliderState::Dragging {
-            return true;
-        }
-
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *state = SliderState::Hover;
-            }
-            CursorTracking::Leaving => {
-                *state = SliderState::Normal;
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => SliderState::Hover,
+            CursorTracking::Leaving => SliderState::Normal,
+        };
+        super::update(&self.state, state)
     }
 }
 

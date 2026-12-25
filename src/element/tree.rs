@@ -391,19 +391,15 @@ impl Element for TreeView {
         scroll_vertically(ctx, &mut scroll, total_height, dir)
     }
 
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
         if !self.enabled {
             return false;
         }
-        match status {
-            CursorTracking::Leaving => {
-                *self.hovered_row.write().unwrap() = None;
-            }
-            _ => {
-                *self.hovered_row.write().unwrap() = self.row_at_point(ctx, p);
-            }
-        }
-        true
+        let hovered = match status {
+            CursorTracking::Leaving => None,
+            _ => self.row_at_point(ctx, p),
+        };
+        super::update(&self.hovered_row, hovered)
     }
 }
 

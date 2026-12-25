@@ -233,26 +233,15 @@ impl Element for SlideSwitch {
         true
     }
 
-    fn cursor(&mut self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
-        if !self.enabled {
+    fn handle_cursor(&self, _ctx: &Context, _p: Point, status: CursorTracking) -> bool {
+        if !self.enabled || *self.state.read().unwrap() == SwitchState::Pressed {
             return false;
         }
-
-        let mut state = self.state.write().unwrap();
-        if *state == SwitchState::Pressed {
-            return true;
-        }
-
-        match status {
-            CursorTracking::Entering | CursorTracking::Hovering => {
-                *state = SwitchState::Hover;
-            }
-            CursorTracking::Leaving => {
-                *state = SwitchState::Normal;
-            }
-        }
-
-        true
+        let state = match status {
+            CursorTracking::Entering | CursorTracking::Hovering => SwitchState::Hover,
+            CursorTracking::Leaving => SwitchState::Normal,
+        };
+        super::update(&self.state, state)
     }
 }
 

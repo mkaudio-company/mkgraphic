@@ -17,12 +17,12 @@ use core_graphics::data_provider::CGDataProvider;
 use core_graphics::image::CGImage;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSCursor, NSEvent, NSGraphicsContext, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSSavePanel, NSScreen, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSSavePanel, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSPoint, NSRect, NSSize, NSString, NSTimer,
@@ -34,7 +34,9 @@ use crate::element::context::Context;
 use crate::element::ElementPtr;
 use crate::support::canvas::Canvas;
 use crate::support::point::{Extent, Point};
-use crate::view::{modifiers, CursorType, KeyCode, MouseButton, MouseButtonKind, View};
+use crate::view::{
+    modifiers, CursorTracking, CursorType, KeyCode, MouseButton, MouseButtonKind, View,
+};
 
 /// Converts NSPoint to our Point type.
 fn ns_point_to_point(p: NSPoint) -> Point {
@@ -889,6 +891,8 @@ struct MKViewIvars {
     canvas: RefCell<Option<Canvas>>,
     content: RefCell<Option<ElementPtr>>,
     size: RefCell<Extent>,
+    /// Whether the mouse cursor is over the view.
+    hovering: Cell<bool>,
 }
 
 declare_class!(
@@ -958,6 +962,31 @@ declare_class!(
         #[method(otherMouseDragged:)]
         fn other_mouse_dragged(&self, event: &NSEvent) {
             self.handle_mouse_drag(event);
+        }
+
+        #[method(mouseMoved:)]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let entered = !self.ivars().hovering.replace(true);
+            self.handle_cursor(
+                self.event_position(event),
+                if entered {
+                    CursorTracking::Entering
+                } else {
+                    CursorTracking::Hovering
+                },
+            );
+        }
+
+        #[method(mouseExited:)]
+        fn mouse_exited(&self, event: &NSEvent) {
+            if self.ivars().hovering.replace(false) {
+                self.handle_cursor(self.event_position(event), CursorTracking::Leaving);
+            }
+        }
+
+        #[method(mkRedraw)]
+        fn mk_redraw(&self) {
+            unsafe { self.setNeedsDisplay(true) };
         }
 
         #[method(scrollWheel:)]
@@ -1042,9 +1071,30 @@ impl MKView {
             canvas: RefCell::new(None),
             content: RefCell::new(None),
             size: RefCell::new(size),
+            hovering: Cell::new(false),
         });
 
-        unsafe { msg_send_id![super(this), initWithFrame: frame] }
+        let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
+        // Mouse movement without a button held is only reported on request.
+        let options = NSTrackingAreaOptions::NSTrackingMouseMoved
+            | NSTrackingAreaOptions::NSTrackingMouseEnteredAndExited
+            | NSTrackingAreaOptions::NSTrackingActiveInKeyWindow
+            | NSTrackingAreaOptions::NSTrackingInVisibleRect;
+        unsafe {
+            let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                frame,
+                options,
+                Some(&this),
+                None,
+            );
+            this.addTrackingArea(&area);
+        }
+        this
+    }
+
+    fn handle_cursor(&self, p: Point, status: CursorTracking) {
+        self.dispatch(|content, ctx| content.handle_cursor(ctx, p, status));
     }
 
     fn set_content(&self, content: ElementPtr) {
@@ -1062,15 +1112,21 @@ impl MKView {
     /// returns true.
     fn dispatch(&self, f: impl FnOnce(&ElementPtr, &Context) -> bool) {
         let ivars = self.ivars();
-        // Not borrowed while the content handles the event, since that may set
-        // another content or resize the window.
         let size = *ivars.size.borrow();
-        let Some(content) = ivars.content.borrow().clone() else {
+        let Some((redraw, later)) = super::dispatch(&ivars.content, size, f) else {
             return;
         };
-        if super::with_event_context(size, |ctx| f(&content, ctx)) == Some(true) {
-            unsafe {
+        unsafe {
+            if redraw {
                 self.setNeedsDisplay(true);
+            }
+            if let Some(delay) = later {
+                let () = msg_send![
+                    self,
+                    performSelector: sel!(mkRedraw),
+                    withObject: std::ptr::null::<objc2::runtime::AnyObject>(),
+                    afterDelay: delay.as_secs_f64(),
+                ];
             }
         }
     }

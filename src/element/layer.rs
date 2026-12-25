@@ -5,7 +5,7 @@ use super::context::{BasicContext, Context};
 use super::{share, Element, ElementPtr, FocusRequest, ViewLimits, ViewStretch};
 use crate::support::point::Point;
 use crate::support::rect::Rect;
-use crate::view::{KeyInfo, MouseButton, TextInfo};
+use crate::view::{CursorTracking, KeyInfo, MouseButton, TextInfo};
 use std::any::Any;
 
 /// Layer element - stacks children on top of each other.
@@ -230,6 +230,11 @@ impl Element for Deck {
     fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
         self.active()
             .is_some_and(|child| child.handle_scroll(ctx, dir, p))
+    }
+
+    fn handle_cursor(&self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
+        self.active()
+            .is_some_and(|child| child.handle_cursor(ctx, p, status))
     }
 
     fn is_enabled(&self) -> bool {

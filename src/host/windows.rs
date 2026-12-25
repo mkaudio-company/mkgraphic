@@ -8,14 +8,17 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::rc::Rc;
+use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, StretchDIBits, UpdateWindow, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+    StretchDIBits, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -26,31 +29,37 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_CROSS,
-    IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
-    WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnableMenuItem, GetClientRect, GetMessageW,
+    GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, IsWindowVisible, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, GWL_STYLE, HTCLIENT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZENS,
+    IDC_SIZEWE, MF_BYCOMMAND, MF_GRAYED, MINMAXINFO, MSG, SC_CLOSE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_DESTROY,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
-use super::CloseBehavior;
+use super::{ClickCounter, CloseBehavior, WindowPosition, WindowStyle};
 use crate::element::context::Context;
 use crate::element::ElementPtr;
 use crate::support::canvas::Canvas;
 use crate::support::point::{Extent, Point};
 use crate::view::{
-    CursorType, KeyAction, KeyCode, KeyInfo, MouseButton, MouseButtonKind, TextInfo, View,
+    CursorTracking, CursorType, KeyAction, KeyCode, KeyInfo, MouseButton, MouseButtonKind,
+    TextInfo, View,
 };
 
 /// Translates a Windows virtual key code to our KeyCode enum.
@@ -158,8 +167,15 @@ pub fn get_modifiers() -> i32 {
     mods
 }
 
-/// Sets the cursor type.
+/// Sets the cursor type. It is kept while the cursor is over a window of this
+/// thread.
 pub fn set_cursor(cursor: CursorType) {
+    CURSOR.with(|current| current.set(cursor));
+    apply_cursor(cursor);
+}
+
+/// Shows a cursor until the system asks for one again.
+fn apply_cursor(cursor: CursorType) {
     unsafe {
         let cursor_id = match cursor {
             CursorType::Arrow => IDC_ARROW,
@@ -184,9 +200,8 @@ fn get_mouse_pos(lparam: LPARAM) -> POINT {
 }
 
 /// Per-window state, addressed from `window_proc` via `GWLP_USERDATA` since
-/// Win32 has no equivalent of Cocoa's per-object ivars. Owned by the
-/// `WindowsWindow` that created it; freed on `WM_DESTROY` (see
-/// `window_proc`).
+/// Win32 has no equivalent of Cocoa's per-object ivars. The window holds one
+/// reference, which it gives up on `WM_DESTROY` (see `window_proc`).
 #[derive(Default)]
 struct WindowState {
     canvas: RefCell<Option<Canvas>>,
@@ -194,19 +209,30 @@ struct WindowState {
     /// Logical (DPI-independent) size, matching the `Extent` semantics used
     /// everywhere else in the element tree - not the raw pixel size Win32
     /// APIs like `GetClientRect` report.
-    size: RefCell<Extent>,
+    size: Cell<Extent>,
+    /// Smallest and largest size of the content, in points.
+    size_limits: Cell<(Option<Extent>, Option<Extent>)>,
+    on_focus: RefCell<Option<Rc<dyn Fn()>>>,
+    clicks: ClickCounter,
+    /// Whether the mouse cursor is over the window.
+    hovering: Cell<bool>,
+    /// The first half of a character that takes two `WM_CHAR` messages.
+    high_surrogate: Cell<Option<u16>>,
 }
 
-/// Retrieves the state a `WindowsWindow` stashed on its `HWND`, if any.
+/// Retrieves the state a `WindowsWindow` stashed on its `HWND`, if any. It
+/// stays valid if the window is destroyed in the meantime, which an element
+/// may well do while it handles an event.
 ///
 /// # Safety
-/// `hwnd` must be a window created by [`WindowsWindow::new`] (or null/
-/// foreign, in which case this returns `None`); the returned reference's
-/// lifetime is tied to that window's lifetime, not actually `'static` -
-/// callers must not retain it past the window's destruction.
-unsafe fn window_state(hwnd: HWND) -> Option<&'static WindowState> {
+/// `hwnd` must be a window created by [`WindowsWindow::new`], or null.
+unsafe fn window_state(hwnd: HWND) -> Option<Rc<WindowState>> {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
-    ptr.as_ref()
+    if ptr.is_null() {
+        return None;
+    }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
 }
 
 /// This window's current DPI scale (96 DPI == 1.0), for converting between
@@ -217,17 +243,68 @@ fn window_scale(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
 }
 
-/// Dispatches `f` with a `Context` bound to `state`'s current logical size
-/// and content, if any content is set. Used by every input handler below,
-/// which all need the same throwaway `View`/`Canvas`/`Context` scaffolding
-/// that `Context` requires but that none of them actually render with.
-fn with_content_context(state: &WindowState, f: impl FnOnce(&ElementPtr, &Context)) {
-    let content_ref = state.content.borrow();
-    let Some(ref content) = *content_ref else {
+/// Converts a position in the client area to points.
+fn to_points(hwnd: HWND, p: POINT) -> Point {
+    let scale = window_scale(hwnd);
+    Point::new(p.x as f32 / scale, p.y as f32 / scale)
+}
+
+/// Returns the size of a whole window whose client area has the given size in
+/// points.
+fn outer_size(hwnd: HWND, size: Extent) -> (i32, i32) {
+    let scale = window_scale(hwnd);
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: (size.x * scale).round() as i32,
+        bottom: (size.y * scale).round() as i32,
+    };
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+        let dpi = GetDpiForWindow(hwnd);
+        let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE::default(), dpi);
+    }
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+/// Timer of a window that redraws it once.
+const REDRAW_TIMER: usize = 1;
+
+/// Passes an event to the content of a window. Redraws the window if `f`
+/// returns true.
+fn dispatch(hwnd: HWND, state: &WindowState, f: impl FnOnce(&ElementPtr, &Context) -> bool) {
+    let Some((redraw, later)) = super::dispatch(&state.content, state.size.get(), f) else {
         return;
     };
-    let size = *state.size.borrow();
-    super::with_event_context(size, |ctx| f(content, ctx));
+    unsafe {
+        if redraw {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        if let Some(delay) = later {
+            // Rounded up, to not draw just before it is due.
+            let delay = delay.as_micros().div_ceil(1000).max(1);
+            SetTimer(
+                hwnd,
+                REDRAW_TIMER,
+                u32::try_from(delay).unwrap_or(u32::MAX),
+                None,
+            );
+        }
+    }
+}
+
+/// Returns the button that is held during a mouse message, if any.
+fn held_button(wparam: WPARAM) -> Option<MouseButtonKind> {
+    let held = |mask: u32| wparam.0 as u32 & mask != 0;
+    if held(MK_LBUTTON.0) {
+        Some(MouseButtonKind::Left)
+    } else if held(MK_MBUTTON.0) {
+        Some(MouseButtonKind::Middle)
+    } else if held(MK_RBUTTON.0) {
+        Some(MouseButtonKind::Right)
+    } else {
+        None
+    }
 }
 
 fn mouse_button_kind(msg: u32) -> MouseButtonKind {
@@ -247,13 +324,11 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match msg {
         WM_DESTROY => {
-            // The state was `Box::into_raw`'d in `WindowsWindow::new`; this
-            // is the one place it's reclaimed, since `WM_DESTROY` is the
-            // last message a window receives.
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+            // Give up the reference that the window has held since
+            // `WindowsWindow::new_with_style`.
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const WindowState;
             if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Rc::from_raw(ptr));
             }
             // Only quit the message loop if this was the last live window
             // and nobody asked to keep running past that (see
@@ -271,7 +346,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_PAINT => {
             if let Some(state) = window_state(hwnd) {
-                paint(hwnd, state);
+                paint(hwnd, &state);
             }
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
@@ -283,28 +358,74 @@ unsafe extern "system" fn window_proc(
                 let width = (lparam.0 & 0xFFFF) as u32 as f32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as u32 as f32;
                 let scale = window_scale(hwnd);
-                *state.size.borrow_mut() = Extent::new(width / scale, height / scale);
+                state.size.set(Extent::new(width / scale, height / scale));
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            if let Some(state) = window_state(hwnd) {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                let (min, max) = state.size_limits.get();
+                if let Some(min) = min {
+                    let (x, y) = outer_size(hwnd, min);
+                    info.ptMinTrackSize = POINT { x, y };
+                }
+                if let Some(max) = max {
+                    let (x, y) = outer_size(hwnd, max);
+                    info.ptMaxTrackSize = POINT { x, y };
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Moved to a screen with another scale: take the suggested size.
+            let rect = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            let callback = window_state(hwnd).and_then(|state| state.on_focus.borrow().clone());
+            if let Some(callback) = callback {
+                callback();
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            apply_cursor(CURSOR.with(|cursor| cursor.get()));
+            LRESULT(1)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP => {
             if let Some(state) = window_state(hwnd) {
                 let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
-                let scale = window_scale(hwnd);
-                let raw = get_mouse_pos(lparam);
-                let pos = Point::new(raw.x as f32 / scale, raw.y as f32 / scale);
+                // Follow a drag outside of the window, until the last button
+                // is released.
+                if down {
+                    SetCapture(hwnd);
+                } else if held_button(wparam).is_none() {
+                    let _ = ReleaseCapture();
+                }
 
+                let pos = to_points(hwnd, get_mouse_pos(lparam));
+                let button = mouse_button_kind(msg);
                 let mouse_btn = MouseButton {
                     down,
-                    click_count: 1,
-                    button: mouse_button_kind(msg),
+                    click_count: state.clicks.count(button, down, pos, Instant::now()),
+                    button,
                     modifiers: get_modifiers(),
                     pos,
                 };
 
-                with_content_context(state, |content, ctx| {
+                dispatch(hwnd, &state, |content, ctx| {
                     // Clear focus before dispatching the click, same reasoning
                     // as the macOS backend: if the click lands on a focusable
                     // control, that control's own re-focus in handle_click
@@ -312,58 +433,77 @@ unsafe extern "system" fn window_proc(
                     if down {
                         content.clear_focus();
                     }
-                    let _ = content.handle_click(ctx, mouse_btn);
+                    content.handle_click(ctx, mouse_btn);
+                    true
                 });
-                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             if let Some(state) = window_state(hwnd) {
-                // Only forward as a drag while a button is actually held,
-                // matching the macOS backend (which only wires up
-                // `mouseDragged:`, not plain `mouseMoved:`/hover tracking).
-                let buttons_down =
-                    (wparam.0 & (MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0) as usize) != 0;
-                if buttons_down {
-                    let scale = window_scale(hwnd);
-                    let raw = get_mouse_pos(lparam);
-                    let pos = Point::new(raw.x as f32 / scale, raw.y as f32 / scale);
-
+                let pos = to_points(hwnd, get_mouse_pos(lparam));
+                if let Some(button) = held_button(wparam) {
                     let mouse_btn = MouseButton {
                         down: true,
                         click_count: 1,
-                        button: MouseButtonKind::Left,
+                        button,
                         modifiers: get_modifiers(),
                         pos,
                     };
-
-                    with_content_context(state, |content, ctx| {
+                    dispatch(hwnd, &state, |content, ctx| {
                         content.handle_drag(ctx, mouse_btn);
+                        true
                     });
-                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    let status = if state.hovering.replace(true) {
+                        CursorTracking::Hovering
+                    } else {
+                        // WM_MOUSELEAVE is only sent on request, once.
+                        let mut request = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut request);
+                        CursorTracking::Entering
+                    };
+                    dispatch(hwnd, &state, |content, ctx| {
+                        content.handle_cursor(ctx, pos, status)
+                    });
                 }
             }
             LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
+        WM_MOUSELEAVE => {
             if let Some(state) = window_state(hwnd) {
-                // Unlike the other mouse messages, WM_MOUSEWHEEL's lParam is
-                // in *screen* coordinates - convert to client coordinates
-                // before use.
+                if state.hovering.replace(false) {
+                    // The message has no position.
+                    let pos = Point::new(-1.0, -1.0);
+                    dispatch(hwnd, &state, |content, ctx| {
+                        content.handle_cursor(ctx, pos, CursorTracking::Leaving)
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if let Some(state) = window_state(hwnd) {
+                // Unlike the other mouse messages, the lParam is in *screen*
+                // coordinates - convert to client coordinates before use.
                 let mut pt = get_mouse_pos(lparam);
                 let _ = ScreenToClient(hwnd, &mut pt);
+                let pos = to_points(hwnd, pt);
 
-                let scale = window_scale(hwnd);
-                let pos = Point::new(pt.x as f32 / scale, pt.y as f32 / scale);
-
-                let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
-                let dir = Point::new(0.0, wheel_delta);
-
-                with_content_context(state, |content, ctx| {
-                    if content.handle_scroll(ctx, dir, pos) {
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                let dir = if msg == WM_MOUSEWHEEL {
+                    Point::new(0.0, delta)
+                } else {
+                    // Positive to the right, where the others are to the left.
+                    Point::new(-delta, 0.0)
+                };
+                dispatch(hwnd, &state, |content, ctx| {
+                    content.handle_scroll(ctx, dir, pos)
                 });
             }
             LRESULT(0)
@@ -382,35 +522,43 @@ unsafe extern "system" fn window_proc(
                     modifiers: get_modifiers(),
                 };
 
-                with_content_context(state, |content, ctx| {
-                    if content.handle_key(ctx, key_info) {
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
+                dispatch(hwnd, &state, |content, ctx| {
+                    content.handle_key(ctx, key_info)
                 });
             }
             LRESULT(0)
         }
         WM_CHAR => {
             if let Some(state) = window_state(hwnd) {
-                // WM_CHAR delivers one UTF-16 code unit per message; this
-                // doesn't reassemble surrogate pairs (characters outside the
-                // BMP), matching the scope of everything else here as a
-                // first real implementation rather than a complete IME/
-                // Unicode-input pipeline.
-                if let Some(c) = char::from_u32(wparam.0 as u32) {
-                    if !c.is_control() || c == '\n' || c == '\t' {
-                        let text_info = TextInfo {
-                            codepoint: c,
-                            modifiers: get_modifiers(),
-                        };
-                        with_content_context(state, |content, ctx| {
-                            if content.handle_text(ctx, text_info) {
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                        });
+                // WM_CHAR delivers one UTF-16 code unit per message, so some
+                // characters take two.
+                let unit = wparam.0 as u16;
+                let high = state.high_surrogate.take();
+                let c = match unit {
+                    0xD800..=0xDBFF => {
+                        state.high_surrogate.set(Some(unit));
+                        None
                     }
+                    0xDC00..=0xDFFF => high
+                        .and_then(|high| char::decode_utf16([high, unit]).next())
+                        .and_then(Result::ok),
+                    _ => char::from_u32(unit.into()),
+                };
+                if let Some(c) = c.filter(|&c| !c.is_control() || c == '\n' || c == '\t') {
+                    let text_info = TextInfo {
+                        codepoint: c,
+                        modifiers: get_modifiers(),
+                    };
+                    dispatch(hwnd, &state, |content, ctx| {
+                        content.handle_text(ctx, text_info)
+                    });
                 }
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == REDRAW_TIMER => {
+            let _ = KillTimer(hwnd, REDRAW_TIMER);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -441,7 +589,7 @@ fn paint(hwnd: HWND, state: &WindowState) {
 
         let scale = window_scale(hwnd);
         let logical_size = Extent::new(pixel_width as f32 / scale, pixel_height as f32 / scale);
-        *state.size.borrow_mut() = logical_size;
+        state.size.set(logical_size);
 
         {
             let mut canvas_opt = state.canvas.borrow_mut();
@@ -543,6 +691,7 @@ thread_local! {
     // reachable from it, so this state has to live somewhere
     // process/thread-global rather than on a struct - same reasoning as
     // `TIMER_CALLBACKS` above.
+    static CURSOR: Cell<CursorType> = const { Cell::new(CursorType::Arrow) };
     static WINDOW_COUNT: Cell<u32> = const { Cell::new(0) };
     static QUIT_ON_LAST_WINDOW_CLOSED: Cell<bool> = const { Cell::new(true) };
 }
@@ -679,9 +828,34 @@ pub struct WindowsWindow {
     view: Option<View>,
 }
 
+/// Translates a style to window style flags.
+fn window_style(style: WindowStyle) -> WINDOW_STYLE {
+    if style.borderless {
+        return WS_POPUP;
+    }
+    let mut flags = WS_CAPTION;
+    if style.closable || style.miniaturizable {
+        // All buttons depend on it. The close button can be grayed out.
+        flags |= WS_SYSMENU;
+    }
+    if style.miniaturizable {
+        flags |= WS_MINIMIZEBOX;
+    }
+    if style.resizable {
+        flags |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+    }
+    flags
+}
+
 impl WindowsWindow {
-    /// Creates a new Windows window.
+    /// Creates a new Windows window. `size` is that of the content, without
+    /// the title bar and the borders.
     pub fn new(title: &str, size: Extent) -> Option<Self> {
+        Self::new_with_style(title, size, WindowStyle::default())
+    }
+
+    /// Creates a new Windows window with the given style, see [`Self::new`].
+    pub fn new_with_style(title: &str, size: Extent, style: WindowStyle) -> Option<Self> {
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
 
@@ -701,23 +875,15 @@ impl WindowsWindow {
             // Convert title to wide string
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
 
-            // `size` is logical (point) units, matching every other backend;
-            // Win32 window creation wants physical pixels, so scale by the
-            // system DPI (the best estimate available before the window -
-            // and thus its own per-monitor DPI - exists).
-            let scale = GetDpiForSystem() as f32 / 96.0;
-            let pixel_width = (size.x * scale).round() as i32;
-            let pixel_height = (size.y * scale).round() as i32;
-
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 class_name,
                 PCWSTR(title_wide.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
+                window_style(style),
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                pixel_width,
-                pixel_height,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
                 None,
                 None,
                 instance,
@@ -727,18 +893,25 @@ impl WindowsWindow {
                 return None;
             }
 
-            let state = Box::new(WindowState {
-                canvas: RefCell::new(None),
-                content: RefCell::new(None),
-                size: RefCell::new(size),
+            if !style.closable && !style.borderless {
+                let menu = GetSystemMenu(hwnd, false);
+                let _ = EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+            }
+
+            let state = Rc::new(WindowState {
+                size: Cell::new(size),
+                ..Default::default()
             });
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state) as isize);
             WINDOW_COUNT.with(|count| count.set(count.get() + 1));
 
-            Some(Self {
+            let this = Self {
                 hwnd,
                 view: Some(View::new(size)),
-            })
+            };
+            // Only now it is known what scale the window has.
+            this.set_size(size);
+            Some(this)
         }
     }
 
@@ -755,34 +928,67 @@ impl WindowsWindow {
         unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
-    /// Returns the window size.
+    /// Returns the size of the window's content, in points.
     pub fn size(&self) -> Extent {
+        unsafe { window_state(self.hwnd) }.map_or(Extent::default(), |state| state.size.get())
+    }
+
+    /// Sets the size of the window's content, in points.
+    pub fn set_size(&self, size: Extent) {
+        let (width, height) = outer_size(self.hwnd, size);
         unsafe {
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut rect);
-            Extent::new(
-                (rect.right - rect.left) as f32,
-                (rect.bottom - rect.top) as f32,
-            )
+            let flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.hwnd, None, 0, 0, width, height, flags);
         }
     }
 
-    /// Sets the window size.
-    pub fn set_size(&self, size: Extent) {
+    /// Sets the smallest and the largest size, in points, that the content can
+    /// be resized to.
+    pub fn set_size_limits(&self, min: Option<Extent>, max: Option<Extent>) {
+        if let Some(state) = unsafe { window_state(self.hwnd) } {
+            let (old_min, old_max) = state.size_limits.get();
+            state.size_limits.set((min.or(old_min), max.or(old_max)));
+        }
+    }
+
+    /// Moves the top left corner of the window to `position`, in points, or
+    /// centers the window on its screen.
+    pub fn set_position(&self, position: WindowPosition) {
+        let center = WindowPosition::center();
+        let scale = window_scale(self.hwnd);
         unsafe {
-            let scale = window_scale(self.hwnd);
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                (size.x * scale).round() as i32,
-                (size.y * scale).round() as i32,
-                SWP_NOZORDER | SWP_NOMOVE,
-            );
-            if let Some(state) = window_state(self.hwnd) {
-                *state.size.borrow_mut() = size;
-            }
+            let (x, y) = if (position.x, position.y) == (center.x, center.y) {
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let mut rect = RECT::default();
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                if !GetMonitorInfoW(monitor, &mut info).as_bool()
+                    || GetWindowRect(self.hwnd, &mut rect).is_err()
+                {
+                    return;
+                }
+                // Without the taskbar.
+                let work = info.rcWork;
+                let free_x = (work.right - work.left) - (rect.right - rect.left);
+                let free_y = (work.bottom - work.top) - (rect.bottom - rect.top);
+                (work.left + free_x.max(0) / 2, work.top + free_y.max(0) / 2)
+            } else {
+                (
+                    (position.x as f32 * scale).round() as i32,
+                    (position.y as f32 * scale).round() as i32,
+                )
+            };
+            let flags = SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, flags);
+        }
+    }
+
+    /// Calls `callback` whenever this window gets the keyboard input.
+    pub fn on_focus(&self, callback: impl Fn() + 'static) {
+        if let Some(state) = unsafe { window_state(self.hwnd) } {
+            *state.on_focus.borrow_mut() = Some(Rc::new(callback));
         }
     }
 
@@ -912,5 +1118,74 @@ pub fn set_clipboard(text: &str) {
             }
         }
         let _ = GlobalFree(memory);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::button::{button, ToggleButton};
+    use crate::element::share;
+    use crate::element::text_box::TextBox;
+    use std::sync::Arc;
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    const SIZE: Extent = Extent { x: 300.0, y: 150.0 };
+
+    #[test]
+    fn a_window_has_the_size_and_position_asked_for() {
+        let style = WindowStyle {
+            miniaturizable: false,
+            ..Default::default()
+        };
+        let window = WindowsWindow::new_with_style("Test", SIZE, style).unwrap();
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(window.hwnd, &mut rect) }.unwrap();
+        let scale = window_scale(window.hwnd);
+        assert_eq!(rect.right, (SIZE.x * scale).round() as i32);
+        assert_eq!(window.size(), SIZE);
+
+        window.set_position(WindowPosition::new(30, 40));
+        unsafe { GetWindowRect(window.hwnd, &mut rect) }.unwrap();
+        assert_eq!(rect.left, (30.0 * scale).round() as i32);
+        window.close();
+    }
+
+    #[test]
+    fn mouse_and_text_reach_the_content() {
+        let window = WindowsWindow::new("Test", SIZE).unwrap();
+        let send = |msg, wparam: u32, x: u16, y: u16| unsafe {
+            let position = LPARAM(isize::from(y as i16) << 16 | x as isize);
+            SendMessageW(window.hwnd, msg, WPARAM(wparam as usize), position);
+        };
+
+        let button = Arc::new(ToggleButton::new("On"));
+        window.set_content(button.clone());
+        send(WM_LBUTTONDOWN, MK_LBUTTON.0, 5, 5);
+        send(WM_LBUTTONUP, 0, 5, 5);
+        assert!(button.value());
+
+        let text = Arc::new(TextBox::new());
+        window.set_content(text.clone());
+        send(WM_LBUTTONDOWN, MK_LBUTTON.0, 5, 5);
+        send(WM_LBUTTONUP, 0, 5, 5);
+        for unit in "a🎵".encode_utf16() {
+            send(WM_CHAR, unit.into(), 0, 0);
+        }
+        assert_eq!(text.get_text(), "a🎵");
+        window.close();
+    }
+
+    #[test]
+    fn an_element_may_close_its_window() {
+        let window = WindowsWindow::new("Test", SIZE).unwrap();
+        let hwnd = window.hwnd;
+        window.set_content(share(button("Close").on_click(move || unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        })));
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            unsafe { SendMessageW(hwnd, msg, WPARAM(0), LPARAM(5 << 16 | 5)) };
+        }
+        assert!(unsafe { window_state(hwnd) }.is_none());
     }
 }

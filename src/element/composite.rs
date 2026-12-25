@@ -4,7 +4,7 @@ use super::context::{BasicContext, Context};
 use super::{Element, ElementPtr, FocusRequest, ViewLimits};
 use crate::support::point::Point;
 use crate::support::rect::{intersects, Rect};
-use crate::view::{KeyInfo, MouseButton, TextInfo};
+use crate::view::{CursorTracking, KeyInfo, MouseButton, TextInfo};
 use std::any::Any;
 use std::collections::HashSet;
 use std::sync::RwLock;
@@ -22,7 +22,8 @@ pub trait Storage {
     /// Returns the element at the given index.
     fn at(&self, index: usize) -> Option<&dyn Element>;
 
-    /// Returns a mutable reference to the element at the given index.
+    /// Returns a mutable reference to the element at the given index, or `None`
+    /// if there is none or if other pointers to the element exist.
     fn at_mut(&mut self, index: usize) -> Option<&mut dyn Element>;
 }
 
@@ -215,9 +216,8 @@ impl Storage for Composite {
     }
 
     fn at_mut(&mut self, index: usize) -> Option<&mut dyn Element> {
-        // Note: This requires interior mutability pattern for Arc
-        // For now, return None as we can't get mutable access to Arc contents
-        None
+        // An element that is shared with someone else can't be changed.
+        std::sync::Arc::get_mut(self.children.get_mut(index)?).map(|e| e as &mut dyn Element)
     }
 }
 
@@ -337,6 +337,31 @@ impl Element for Composite {
     }
 }
 
+/// Whether the cursor is over the single child of a wrapper, for wrappers that
+/// are larger than their child.
+#[derive(Default)]
+pub(super) struct Hover(RwLock<bool>);
+
+impl Hover {
+    /// Calls `f` with the event that the child gets when the wrapper gets
+    /// `status`, if any. `inside` is whether the cursor is over the child.
+    pub fn track(
+        &self,
+        inside: bool,
+        status: CursorTracking,
+        f: impl FnOnce(CursorTracking) -> bool,
+    ) -> bool {
+        let inside = inside && !matches!(status, CursorTracking::Leaving);
+        let before = std::mem::replace(&mut *self.0.write().unwrap(), inside);
+        match (before, inside) {
+            (false, false) => false,
+            (false, true) => f(CursorTracking::Entering),
+            (true, true) => f(CursorTracking::Hovering),
+            (true, false) => f(CursorTracking::Leaving),
+        }
+    }
+}
+
 /// The children of a container, and the way events are passed on to them.
 ///
 /// This is the part that [`Tile`](super::tile::Tile), [`Grid`](super::grid::Grid)
@@ -350,6 +375,8 @@ pub(super) struct Children {
     stacked: bool,
     /// Index of the child currently capturing mouse drag events, if any.
     drag_capture: RwLock<Option<usize>>,
+    /// Index of the child under the cursor, if any.
+    hovered: RwLock<Option<usize>>,
 }
 
 impl Children {
@@ -359,6 +386,7 @@ impl Children {
             inner: Composite::from_vec(elements),
             stacked,
             drag_capture: RwLock::new(None),
+            hovered: RwLock::new(None),
         }
     }
 
@@ -407,7 +435,10 @@ impl Children {
     pub fn draw(&self, ctx: &Context, bounds: &[Rect]) {
         for (child, &bounds) in self.elements().iter().zip(bounds) {
             if intersects(&bounds, &ctx.bounds) {
+                // The font and colors that a child sets are not for the next.
+                ctx.canvas.borrow_mut().save();
                 child.draw(&ctx.with_bounds(bounds));
+                ctx.canvas.borrow_mut().restore();
             }
         }
     }
@@ -427,7 +458,9 @@ impl Children {
     // own children.
     pub fn draw_overlay(&self, ctx: &Context, bounds: &[Rect]) {
         for (child, &bounds) in self.elements().iter().zip(bounds) {
+            ctx.canvas.borrow_mut().save();
             child.draw_overlay(&ctx.with_bounds(bounds));
+            ctx.canvas.borrow_mut().restore();
         }
     }
 
@@ -503,6 +536,34 @@ impl Children {
         .is_some()
     }
 
+    pub fn handle_cursor(
+        &self,
+        ctx: &Context,
+        bounds: &[Rect],
+        p: Point,
+        status: CursorTracking,
+    ) -> bool {
+        let target = match status {
+            CursorTracking::Leaving => None,
+            // Stacked containers cover each other completely, so only what
+            // they contain counts.
+            _ => self.find(ctx, bounds, |child, ctx| {
+                child.hit_test(ctx, p, self.stacked, false).is_some()
+            }),
+        };
+        let previous = std::mem::replace(&mut *self.hovered.write().unwrap(), target);
+        let notify = |index: Option<usize>, status| {
+            index
+                .and_then(|i| self.at(ctx, bounds, i))
+                .is_some_and(|(child, ctx)| child.handle_cursor(&ctx, p, status))
+        };
+        if previous == target {
+            return notify(target, CursorTracking::Hovering);
+        }
+        let left = notify(previous, CursorTracking::Leaving);
+        notify(target, CursorTracking::Entering) || left
+    }
+
     pub fn clear_focus(&self) {
         for child in self.elements() {
             child.clear_focus();
@@ -570,6 +631,15 @@ macro_rules! container {
 
             fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
                 self.children.handle_scroll(ctx, &self.child_bounds(ctx), dir, p)
+            }
+
+            fn handle_cursor(
+                &self,
+                ctx: &Context,
+                p: Point,
+                status: $crate::view::CursorTracking,
+            ) -> bool {
+                self.children.handle_cursor(ctx, &self.child_bounds(ctx), p, status)
             }
 
             fn wants_control(&self) -> bool {
@@ -717,5 +787,70 @@ impl<const N: usize> Element for ArrayComposite<N> {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::label::label;
+    use crate::element::share;
+    use crate::element::tile::HTile;
+    use crate::support::canvas::Canvas;
+    use crate::support::point::Extent;
+    use crate::view::View;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    /// Records the cursor events that it gets.
+    #[derive(Default)]
+    struct Probe(Arc<RwLock<Vec<CursorTracking>>>);
+
+    impl Element for Probe {
+        fn hit_test(&self, ctx: &Context, p: Point, _: bool, _: bool) -> Option<&dyn Element> {
+            ctx.bounds.contains(p).then_some(self as &dyn Element)
+        }
+
+        fn handle_cursor(&self, _: &Context, _: Point, status: CursorTracking) -> bool {
+            self.0.write().unwrap().push(status);
+            status != CursorTracking::Hovering
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn children_are_told_when_the_cursor_enters_and_leaves() {
+        use CursorTracking::*;
+
+        let (left, right) = (Probe::default(), Probe::default());
+        let logs = [left.0.clone(), right.0.clone()];
+        let tile = HTile::from_vec(vec![share(left), share(right)]);
+        let view = View::new(Extent::new(200.0, 50.0));
+        let canvas = RefCell::new(Canvas::new(1, 1).unwrap());
+        let ctx = Context::new(&view, &canvas, view.bounds());
+
+        assert!(tile.handle_cursor(&ctx, Point::new(10.0, 10.0), Entering));
+        assert!(!tile.handle_cursor(&ctx, Point::new(20.0, 10.0), Hovering));
+        assert!(tile.handle_cursor(&ctx, Point::new(150.0, 10.0), Hovering));
+        assert!(tile.handle_cursor(&ctx, Point::new(-1.0, -1.0), Leaving));
+        assert_eq!(*logs[0].read().unwrap(), [Entering, Hovering, Leaving]);
+        assert_eq!(*logs[1].read().unwrap(), [Entering, Leaving]);
+    }
+
+    #[test]
+    fn only_unshared_children_can_be_changed() {
+        let shared = share(label("shared"));
+        let mut tile = HTile::from_vec(vec![shared.clone(), share(label("own"))]);
+        assert!(tile.at_mut(0).is_none());
+        assert!(tile.at_mut(1).is_some());
+        drop(shared);
+        assert!(tile.at_mut(0).is_some());
     }
 }
