@@ -117,7 +117,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mkgraphic = "0.5"
+mkgraphic = "0.6"
 ```
 
 ### Basic Example
@@ -390,7 +390,7 @@ conflicting with it.
 
 ## Changelog
 
-### Unreleased
+### 0.6.0
 
 Fixed:
 - No platform passed on mouse movement, so tooltips never appeared and nothing was highlighted under the cursor. Elements get it through the new `Element::handle_cursor`. If you override `cursor`, override that instead.
