@@ -2,709 +2,181 @@
 //!
 //! Tiles arrange elements in vertical or horizontal sequences.
 
-use super::composite::{Composite, CompositeBase, Storage};
+use super::composite::{container, Children, CompositeBase, Storage};
 use super::context::{BasicContext, Context};
-use super::{share, Element, ElementPtr, FocusRequest, ViewLimits, FULL_EXTENT};
+use super::{share, Element, ElementPtr, ViewLimits, FULL_EXTENT};
 use crate::support::point::Point;
 use crate::support::rect::Rect;
-use std::any::Any;
-use std::sync::RwLock;
+
+/// An element that arranges its children in a row or in a column.
+///
+/// Every child gets its minimum size along the direction of the tile. Room to
+/// spare is distributed in proportion to the stretch of the children, up to
+/// their maximum size. Use it as [`VTile`] or [`HTile`].
+pub struct Tile<const HORIZONTAL: bool> {
+    children: Children,
+}
 
 /// Vertical tile element - stacks children vertically.
-pub struct VTile {
-    inner: Composite,
-    /// Index of the child currently capturing mouse drag events, if any.
-    drag_capture: RwLock<Option<usize>>,
-}
-
-impl VTile {
-    /// Creates a new empty vertical tile.
-    pub fn new() -> Self {
-        Self {
-            inner: Composite::new(),
-            drag_capture: RwLock::new(None),
-        }
-    }
-
-    /// Creates a vertical tile from a vector of elements.
-    pub fn from_vec(children: Vec<ElementPtr>) -> Self {
-        Self {
-            inner: Composite::from_vec(children),
-            drag_capture: RwLock::new(None),
-        }
-    }
-
-    /// Adds an element.
-    pub fn push(&mut self, element: ElementPtr) {
-        self.inner.push(element);
-    }
-
-    fn compute_layout(&self, ctx: &BasicContext, height: f32) -> Vec<f32> {
-        let count = self.inner.len();
-        if count == 0 {
-            return vec![0.0];
-        }
-
-        let mut tiles = vec![0.0; count + 1];
-        let mut total_min = 0.0f32;
-        let mut total_stretch = 0.0f32;
-
-        // Calculate minimum heights and stretch factors
-        for i in 0..count {
-            if let Some(child) = self.inner.at(i) {
-                let limits = child.limits(ctx);
-                let stretch = child.stretch();
-                total_min += limits.min.y;
-                total_stretch += stretch.y;
-            }
-        }
-
-        // Distribute extra space
-        let extra = (height - total_min).max(0.0);
-        let mut y = 0.0f32;
-
-        for (i, tile_slot) in tiles.iter_mut().enumerate().take(count) {
-            *tile_slot = y;
-            if let Some(child) = self.inner.at(i) {
-                let limits = child.limits(ctx);
-                let stretch = child.stretch();
-
-                let mut elem_height = limits.min.y;
-                if total_stretch > 0.0 {
-                    let alloc = extra * (stretch.y / total_stretch);
-                    elem_height = (elem_height + alloc).min(limits.max.y);
-                }
-                y += elem_height;
-            }
-        }
-        tiles[count] = y;
-
-        tiles
-    }
-}
-
-impl Default for VTile {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Storage for VTile {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn at(&self, index: usize) -> Option<&dyn Element> {
-        self.inner.at(index)
-    }
-
-    fn at_mut(&mut self, index: usize) -> Option<&mut dyn Element> {
-        self.inner.at_mut(index)
-    }
-}
-
-impl CompositeBase for VTile {
-    fn bounds_of(&self, ctx: &Context, index: usize) -> Rect {
-        // Recomputed on every call rather than cached keyed on the
-        // container's own outer height: a child's `limits()` can change
-        // without the container's height changing at all (e.g. `Splitter`
-        // dragging calls `CodeEditor::set_height` on a sibling), and a
-        // cache keyed only on outer height has no way to notice that --
-        // the previous version of this cache went stale exactly that way,
-        // silently freezing the layout the first time something like that
-        // happened. Cheap in practice: children counts here are small
-        // (a handful), so this is O(children) per call, not a hot path
-        // worth a fragile cache for.
-        let count = self.inner.len();
-        if count == 0 {
-            return Rect::zero();
-        }
-        let height = ctx.bounds.height();
-        let basic_ctx = BasicContext::new(ctx.view, ctx.canvas);
-        let tiles = self.compute_layout(&basic_ctx, height);
-
-        if index >= tiles.len().saturating_sub(1) {
-            return Rect::zero();
-        }
-
-        Rect {
-            left: ctx.bounds.left,
-            top: ctx.bounds.top + tiles[index],
-            right: ctx.bounds.right,
-            bottom: ctx.bounds.top + tiles[index + 1],
-        }
-    }
-}
-
-impl Element for VTile {
-    fn limits(&self, ctx: &BasicContext) -> ViewLimits {
-        let mut min_height = 0.0f32;
-        let mut max_height = 0.0f32;
-        let mut min_width = 0.0f32;
-        let mut max_width = FULL_EXTENT;
-
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let limits = child.limits(ctx);
-                min_height += limits.min.y;
-                max_height += limits.max.y;
-                min_width = min_width.max(limits.min.x);
-                max_width = max_width.min(limits.max.x);
-            }
-        }
-
-        ViewLimits {
-            min: Point::new(min_width, min_height),
-            max: Point::new(max_width.max(min_width), max_height.max(min_height)),
-        }
-    }
-
-    fn draw(&self, ctx: &Context) {
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let bounds = self.bounds_of(ctx, i);
-                if crate::support::rect::intersects(&bounds, &ctx.bounds) {
-                    let child_ctx = ctx.with_bounds(bounds);
-                    child.draw(&child_ctx);
-                }
-            }
-        }
-    }
-
-    // Not a second pass embedded in `draw` -- that was the bug (see
-    // `mkgraphic::element::Element::draw_overlay`'s own doc comment for the
-    // intent, and this crate's memory for the root-cause writeup): a child
-    // that's itself a container would run its *entire* two-phase cycle,
-    // overlay included, to completion inside this container's own normal-
-    // pass loop, before a *later* sibling here had even drawn its normal
-    // content yet -- so that later sibling's normal paint would land on top
-    // of the earlier child's already-finished overlay. A real, global
-    // two-phase guarantee requires every container's `draw` to do *only*
-    // normal content, and a separate, later `draw_overlay` walk (driven from
-    // the root -- see `host::macos::render`/`windows`/`linux`) to run after
-    // the *entire* tree has finished its normal pass, not just this node's
-    // own children.
-    fn draw_overlay(&self, ctx: &Context) {
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let bounds = self.bounds_of(ctx, i);
-                let child_ctx = ctx.with_bounds(bounds);
-                child.draw_overlay(&child_ctx);
-            }
-        }
-    }
-
-    fn layout(&mut self, _ctx: &Context) {
-        // Layout is handled by allocate
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        // First check all children - some may have popups extending beyond bounds
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if let Some(hit) = child.hit_test(&child_ctx, p, leaf, control) {
-                    return Some(hit);
-                }
-            }
-        }
-
-        // If point is within our bounds but no child handled it
-        if ctx.bounds.contains(p) {
-            if leaf {
-                None
-            } else {
-                Some(self)
-            }
-        } else {
-            None
-        }
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: crate::view::MouseButton) -> bool {
-        // On release, deliver to whichever child captured the drag, regardless
-        // of whether the pointer is still within that child's bounds.
-        if !btn.down {
-            if let Some(index) = self.drag_capture.write().unwrap().take() {
-                if let Some(child) = self.inner.at(index) {
-                    let bounds = self.bounds_of(ctx, index);
-                    let child_ctx = ctx.with_bounds(bounds);
-                    return child.handle_click(&child_ctx, btn);
-                }
-            }
-        }
-
-        // Only forward to child that passes hit_test for this position
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                // Check if this child wants the click via hit_test
-                if child.hit_test(&child_ctx, btn.pos, false, false).is_some()
-                    && child.handle_click(&child_ctx, btn)
-                {
-                    if btn.down {
-                        *self.drag_capture.write().unwrap() = Some(i);
-                    }
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: crate::view::MouseButton) {
-        // Route to the child that captured the drag on mouse-down, even if the
-        // pointer has since moved outside that child's bounds (e.g. dragging a
-        // small dial well beyond its own hit region).
-        if let Some(index) = *self.drag_capture.read().unwrap() {
-            if let Some(child) = self.inner.at(index) {
-                let bounds = self.bounds_of(ctx, index);
-                let child_ctx = ctx.with_bounds(bounds);
-                child.handle_drag(&child_ctx, btn);
-                return;
-            }
-        }
-
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.hit_test(&child_ctx, btn.pos, false, false).is_some() {
-                    child.handle_drag(&child_ctx, btn);
-                    return;
-                }
-            }
-        }
-    }
-
-    fn handle_scroll(
-        &self,
-        ctx: &Context,
-        dir: crate::support::point::Point,
-        p: crate::support::point::Point,
-    ) -> bool {
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.hit_test(&child_ctx, p, false, false).is_some()
-                    && child.handle_scroll(&child_ctx, dir, p)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn handle_key(&self, ctx: &Context, k: crate::view::KeyInfo) -> bool {
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.handle_key(&child_ctx, k) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn handle_text(&self, ctx: &Context, info: crate::view::TextInfo) -> bool {
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.handle_text(&child_ctx, info) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn wants_control(&self) -> bool {
-        self.inner.wants_control()
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.inner.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.inner.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.inner.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.inner.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.inner.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.inner.focus()
-    }
-
-    fn clear_focus(&self) {
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                child.clear_focus();
-            }
-        }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
+pub type VTile = Tile<false>;
 
 /// Horizontal tile element - arranges children horizontally.
-pub struct HTile {
-    inner: Composite,
-    /// Index of the child currently capturing mouse drag events, if any.
-    drag_capture: RwLock<Option<usize>>,
-}
+pub type HTile = Tile<true>;
 
-impl HTile {
-    /// Creates a new empty horizontal tile.
+impl<const HORIZONTAL: bool> Tile<HORIZONTAL> {
+    /// Creates a new empty tile.
     pub fn new() -> Self {
-        Self {
-            inner: Composite::new(),
-            drag_capture: RwLock::new(None),
-        }
+        Self::from_vec(Vec::new())
     }
 
-    /// Creates a horizontal tile from a vector of elements.
+    /// Creates a tile from a vector of elements.
     pub fn from_vec(children: Vec<ElementPtr>) -> Self {
         Self {
-            inner: Composite::from_vec(children),
-            drag_capture: RwLock::new(None),
+            children: Children::new(children, false),
         }
     }
 
     /// Adds an element.
     pub fn push(&mut self, element: ElementPtr) {
-        self.inner.push(element);
+        self.children.composite_mut().push(element);
     }
 
-    fn compute_layout(&self, ctx: &BasicContext, width: f32) -> Vec<f32> {
-        let count = self.inner.len();
-        if count == 0 {
-            return vec![0.0];
+    /// Splits `p` into the coordinates along and across the tile.
+    fn split(p: Point) -> (f32, f32) {
+        if HORIZONTAL {
+            (p.x, p.y)
+        } else {
+            (p.y, p.x)
+        }
+    }
+
+    /// The inverse of [`split`](Self::split).
+    fn join(along: f32, across: f32) -> Point {
+        if HORIZONTAL {
+            Point::new(along, across)
+        } else {
+            Point::new(across, along)
+        }
+    }
+
+    /// Returns the size of each child along the tile.
+    fn child_sizes(&self, ctx: &BasicContext, available: f32) -> Vec<f32> {
+        let children = self.children.elements();
+        let mut sizes = Vec::with_capacity(children.len());
+        let mut max_sizes = Vec::with_capacity(children.len());
+        let mut stretches = Vec::with_capacity(children.len());
+        for child in children {
+            let limits = child.limits(ctx);
+            let stretch = child.stretch();
+            sizes.push(Self::split(limits.min).0);
+            max_sizes.push(Self::split(limits.max).0);
+            stretches.push(if HORIZONTAL { stretch.x } else { stretch.y });
         }
 
-        let mut tiles = vec![0.0; count + 1];
-        let mut total_min = 0.0f32;
-        let mut total_stretch = 0.0f32;
-
-        for i in 0..count {
-            if let Some(child) = self.inner.at(i) {
-                let limits = child.limits(ctx);
-                let stretch = child.stretch();
-                total_min += limits.min.x;
-                total_stretch += stretch.x;
+        // Distribute extra space. What a child can't take, as it reaches its
+        // maximum size, goes to the others.
+        let mut extra = available - sizes.iter().sum::<f32>();
+        loop {
+            let total_stretch: f32 = stretches.iter().sum();
+            if extra <= 0.0 || total_stretch <= 0.0 {
+                return sizes;
             }
-        }
 
-        let extra = (width - total_min).max(0.0);
-        let mut x = 0.0f32;
-
-        for (i, tile_slot) in tiles.iter_mut().enumerate().take(count) {
-            *tile_slot = x;
-            if let Some(child) = self.inner.at(i) {
-                let limits = child.limits(ctx);
-                let stretch = child.stretch();
-
-                let mut elem_width = limits.min.x;
-                if total_stretch > 0.0 {
-                    let alloc = extra * (stretch.x / total_stretch);
-                    elem_width = (elem_width + alloc).min(limits.max.x);
+            let share = extra / total_stretch;
+            let mut limited = false;
+            for ((size, &max), stretch) in sizes.iter_mut().zip(&max_sizes).zip(&mut stretches) {
+                if *stretch > 0.0 && *size + share * *stretch >= max {
+                    extra -= (max - *size).max(0.0);
+                    *size = size.max(max);
+                    *stretch = 0.0;
+                    limited = true;
                 }
-                x += elem_width;
+            }
+            if !limited {
+                for (size, stretch) in sizes.iter_mut().zip(&stretches) {
+                    *size += share * stretch;
+                }
+                return sizes;
             }
         }
-        tiles[count] = x;
+    }
 
-        tiles
+    /// Returns the bounds of all children.
+    ///
+    /// Recomputed on every call rather than cached keyed on the
+    /// container's own outer size: a child's `limits()` can change
+    /// without the container's size changing at all (e.g. `Splitter`
+    /// dragging calls `CodeEditor::set_height` on a sibling), and a
+    /// cache keyed only on outer size has no way to notice that --
+    /// the previous version of this cache went stale exactly that way,
+    /// silently freezing the layout the first time something like that
+    /// happened.
+    fn child_bounds(&self, ctx: &Context) -> Vec<Rect> {
+        let (width, height) = (ctx.bounds.width(), ctx.bounds.height());
+        let available = if HORIZONTAL { width } else { height };
+        let sizes = self.child_sizes(&BasicContext::new(ctx.view, ctx.canvas), available);
+
+        let mut start = 0.0;
+        sizes
+            .into_iter()
+            .map(|size| {
+                let end = start + size;
+                let bounds = if HORIZONTAL {
+                    Rect {
+                        left: ctx.bounds.left + start,
+                        right: ctx.bounds.left + end,
+                        ..ctx.bounds
+                    }
+                } else {
+                    Rect {
+                        top: ctx.bounds.top + start,
+                        bottom: ctx.bounds.top + end,
+                        ..ctx.bounds
+                    }
+                };
+                start = end;
+                bounds
+            })
+            .collect()
     }
 }
 
-impl Default for HTile {
+impl<const HORIZONTAL: bool> Default for Tile<HORIZONTAL> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Storage for HTile {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn at(&self, index: usize) -> Option<&dyn Element> {
-        self.inner.at(index)
-    }
-
-    fn at_mut(&mut self, index: usize) -> Option<&mut dyn Element> {
-        self.inner.at_mut(index)
-    }
-}
-
-impl CompositeBase for HTile {
+impl<const HORIZONTAL: bool> CompositeBase for Tile<HORIZONTAL> {
     fn bounds_of(&self, ctx: &Context, index: usize) -> Rect {
-        // Recomputed on every call -- see `VTile::bounds_of`'s comment for
-        // why a cache keyed only on the container's own outer width can't
-        // notice a child's `limits()` changing on its own (e.g. a
-        // `Splitter` calling `TreeView::set_width` on a sibling).
-        let count = self.inner.len();
-        if count == 0 {
-            return Rect::zero();
-        }
-        let width = ctx.bounds.width();
-        let basic_ctx = BasicContext::new(ctx.view, ctx.canvas);
-        let tiles = self.compute_layout(&basic_ctx, width);
-
-        if index >= tiles.len().saturating_sub(1) {
-            return Rect::zero();
-        }
-
-        Rect {
-            left: ctx.bounds.left + tiles[index],
-            top: ctx.bounds.top,
-            right: ctx.bounds.left + tiles[index + 1],
-            bottom: ctx.bounds.bottom,
-        }
+        self.child_bounds(ctx)
+            .get(index)
+            .copied()
+            .unwrap_or(Rect::zero())
     }
 }
 
-impl Element for HTile {
-    fn limits(&self, ctx: &BasicContext) -> ViewLimits {
-        let mut min_width = 0.0f32;
-        let mut max_width = 0.0f32;
-        let mut min_height = 0.0f32;
-        let mut max_height = FULL_EXTENT;
+container! {
+    impl[const HORIZONTAL: bool] for Tile<HORIZONTAL> {
+        fn limits(&self, ctx: &BasicContext) -> ViewLimits {
+            let (mut min_along, mut max_along) = (0.0f32, 0.0f32);
+            let (mut min_across, mut max_across) = (0.0f32, FULL_EXTENT);
 
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
+            for child in self.children.elements() {
                 let limits = child.limits(ctx);
-                min_width += limits.min.x;
-                max_width += limits.max.x;
-                min_height = min_height.max(limits.min.y);
-                max_height = max_height.min(limits.max.y);
+                let (along, across) = Self::split(limits.min);
+                min_along += along;
+                min_across = min_across.max(across);
+                let (along, across) = Self::split(limits.max);
+                max_along += along;
+                max_across = max_across.min(across);
+            }
+
+            ViewLimits {
+                min: Self::join(min_along, min_across),
+                max: Self::join(max_along.max(min_along), max_across.max(min_across)),
             }
         }
-
-        ViewLimits {
-            min: Point::new(min_width, min_height),
-            max: Point::new(max_width.max(min_width), max_height.max(min_height)),
-        }
-    }
-
-    fn draw(&self, ctx: &Context) {
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let bounds = self.bounds_of(ctx, i);
-                if crate::support::rect::intersects(&bounds, &ctx.bounds) {
-                    let child_ctx = ctx.with_bounds(bounds);
-                    child.draw(&child_ctx);
-                }
-            }
-        }
-    }
-
-    // See `VTile::draw_overlay`'s doc comment above (same fix, same reason)
-    // for why this is a separate method rather than a second pass embedded
-    // in `draw`.
-    fn draw_overlay(&self, ctx: &Context) {
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                let bounds = self.bounds_of(ctx, i);
-                let child_ctx = ctx.with_bounds(bounds);
-                child.draw_overlay(&child_ctx);
-            }
-        }
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        // First check all children - some may have popups extending beyond bounds
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if let Some(hit) = child.hit_test(&child_ctx, p, leaf, control) {
-                    return Some(hit);
-                }
-            }
-        }
-
-        // If point is within our bounds but no child handled it
-        if ctx.bounds.contains(p) {
-            if leaf {
-                None
-            } else {
-                Some(self)
-            }
-        } else {
-            None
-        }
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: crate::view::MouseButton) -> bool {
-        // On release, deliver to whichever child captured the drag, regardless
-        // of whether the pointer is still within that child's bounds.
-        if !btn.down {
-            if let Some(index) = self.drag_capture.write().unwrap().take() {
-                if let Some(child) = self.inner.at(index) {
-                    let bounds = self.bounds_of(ctx, index);
-                    let child_ctx = ctx.with_bounds(bounds);
-                    return child.handle_click(&child_ctx, btn);
-                }
-            }
-        }
-
-        // Only forward to child that passes hit_test for this position
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                // Check if this child wants the click via hit_test
-                if child.hit_test(&child_ctx, btn.pos, false, false).is_some()
-                    && child.handle_click(&child_ctx, btn)
-                {
-                    if btn.down {
-                        *self.drag_capture.write().unwrap() = Some(i);
-                    }
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: crate::view::MouseButton) {
-        // Route to the child that captured the drag on mouse-down, even if the
-        // pointer has since moved outside that child's bounds (e.g. dragging a
-        // small dial well beyond its own hit region).
-        if let Some(index) = *self.drag_capture.read().unwrap() {
-            if let Some(child) = self.inner.at(index) {
-                let bounds = self.bounds_of(ctx, index);
-                let child_ctx = ctx.with_bounds(bounds);
-                child.handle_drag(&child_ctx, btn);
-                return;
-            }
-        }
-
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.hit_test(&child_ctx, btn.pos, false, false).is_some() {
-                    child.handle_drag(&child_ctx, btn);
-                    return;
-                }
-            }
-        }
-    }
-
-    fn handle_scroll(
-        &self,
-        ctx: &Context,
-        dir: crate::support::point::Point,
-        p: crate::support::point::Point,
-    ) -> bool {
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.hit_test(&child_ctx, p, false, false).is_some()
-                    && child.handle_scroll(&child_ctx, dir, p)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn handle_key(&self, ctx: &Context, k: crate::view::KeyInfo) -> bool {
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.handle_key(&child_ctx, k) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn handle_text(&self, ctx: &Context, info: crate::view::TextInfo) -> bool {
-        for i in 0..self.inner.len() {
-            let bounds = self.bounds_of(ctx, i);
-            if let Some(child) = self.inner.at(i) {
-                let child_ctx = ctx.with_bounds(bounds);
-                if child.handle_text(&child_ctx, info) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn wants_control(&self) -> bool {
-        self.inner.wants_control()
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.inner.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.inner.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.inner.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.inner.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.inner.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.inner.focus()
-    }
-
-    fn clear_focus(&self) {
-        for i in 0..self.inner.len() {
-            if let Some(child) = self.inner.at(i) {
-                child.clear_focus();
-            }
-        }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -749,6 +221,8 @@ mod tests {
     use super::*;
     use crate::element::{share, ViewStretch};
     use crate::support::canvas::Canvas;
+    use std::any::Any;
+    use std::sync::RwLock;
 
     /// An element whose reported min-size can be changed at runtime via
     /// `&self` (mirroring `CodeEditor::set_height`/`TreeView::set_width`),
@@ -933,5 +407,41 @@ mod tests {
             ],
             "expected both normal draws before either overlay draw, got {log:?}"
         );
+    }
+
+    #[test]
+    fn room_that_a_child_cannot_take_goes_to_the_others() {
+        struct Limited(f32);
+        impl Element for Limited {
+            fn limits(&self, _ctx: &BasicContext) -> ViewLimits {
+                ViewLimits::new(Point::new(10.0, 10.0), Point::new(self.0, self.0))
+            }
+            fn stretch(&self) -> ViewStretch {
+                ViewStretch::new(1.0, 1.0)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let view = crate::view::View::new(crate::support::point::Extent::new(300.0, 300.0));
+        let canvas = std::cell::RefCell::new(Canvas::new(300, 300).unwrap());
+        let ctx = Context::new(&view, &canvas, Rect::new(0.0, 0.0, 300.0, 300.0));
+        let children = || {
+            [40.0, FULL_EXTENT, FULL_EXTENT]
+                .map(|max| share(Limited(max)))
+                .to_vec()
+        };
+
+        let tile = HTile::from_vec(children());
+        assert_eq!(tile.bounds_of(&ctx, 0), Rect::new(0.0, 0.0, 40.0, 300.0));
+        assert_eq!(tile.bounds_of(&ctx, 1), Rect::new(40.0, 0.0, 170.0, 300.0));
+        assert_eq!(tile.bounds_of(&ctx, 2), Rect::new(170.0, 0.0, 300.0, 300.0));
+        assert_eq!(tile.bounds_of(&ctx, 3), Rect::zero());
+        let tile = VTile::from_vec(children());
+        assert_eq!(tile.bounds_of(&ctx, 1), Rect::new(0.0, 40.0, 300.0, 170.0));
     }
 }

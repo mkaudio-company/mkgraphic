@@ -160,23 +160,7 @@ impl Element for BasicButton {
         self.draw_label(ctx);
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!(ButtonState::Disabled => ButtonState::Normal);
 
     fn click(&mut self, ctx: &Context, btn: MouseButton) -> bool {
         self.handle_click(ctx, btn)
@@ -236,28 +220,6 @@ impl Element for BasicButton {
         }
 
         true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-        let mut btn_state = self.state.write().unwrap();
-        if !state {
-            *btn_state = ButtonState::Disabled;
-        } else if *btn_state == ButtonState::Disabled {
-            *btn_state = ButtonState::Normal;
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

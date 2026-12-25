@@ -1,10 +1,9 @@
 //! Size constraint elements.
 
 use super::context::{BasicContext, Context};
-use super::{Element, FocusRequest, ViewLimits, ViewStretch};
+use super::proxy::{forward_to_subject, forward_to_subject_mut};
+use super::{Element, ViewLimits, ViewStretch};
 use crate::support::point::Point;
-use crate::view::{CursorTracking, KeyInfo, MouseButton, TextInfo};
-use std::any::Any;
 
 /// Fixed size element.
 pub struct FixedSize<S: Element> {
@@ -41,113 +40,16 @@ impl<S: Element> FixedSize<S> {
 }
 
 impl<S: Element + 'static> Element for FixedSize<S> {
-    fn limits(&self, ctx: &BasicContext) -> ViewLimits {
+    fn limits(&self, _ctx: &BasicContext) -> ViewLimits {
         ViewLimits::fixed(self.width, self.height)
     }
 
-    fn draw(&self, ctx: &Context) {
-        self.subject.draw(ctx);
+    fn stretch(&self) -> ViewStretch {
+        ViewStretch::new(0.0, 0.0)
     }
 
-    fn draw_overlay(&self, ctx: &Context) {
-        self.subject.draw_overlay(ctx);
-    }
-
-    fn layout(&mut self, ctx: &Context) {
-        self.subject.layout(ctx);
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        self.subject.hit_test(ctx, p, leaf, control)
-    }
-
-    fn wants_control(&self) -> bool {
-        self.subject.wants_control()
-    }
-
-    fn click(&mut self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.click(ctx, btn)
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.handle_click(ctx, btn)
-    }
-
-    fn drag(&mut self, ctx: &Context, btn: MouseButton) {
-        self.subject.drag(ctx, btn);
-    }
-
-    fn key(&mut self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.key(ctx, k)
-    }
-
-    fn text(&mut self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.text(ctx, info)
-    }
-
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        self.subject.cursor(ctx, p, status)
-    }
-
-    fn scroll(&mut self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.scroll(ctx, dir, p)
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
-        self.subject.handle_drag(ctx, btn);
-    }
-
-    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.handle_key(ctx, k)
-    }
-
-    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.handle_text(ctx, info)
-    }
-
-    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.handle_scroll(ctx, dir, p)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.subject.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.subject.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.subject.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.subject.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.subject.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.subject.focus()
-    }
-
-    fn focus_mut(&mut self) -> Option<&mut dyn Element> {
-        self.subject.focus_mut()
-    }
-
-    fn clear_focus(&self) {
-        self.subject.clear_focus();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    forward_to_subject!();
+    forward_to_subject_mut!();
 }
 
 /// Minimum size constraint element.
@@ -171,90 +73,22 @@ impl<S: Element> MinSize<S> {
 impl<S: Element + 'static> Element for MinSize<S> {
     fn limits(&self, ctx: &BasicContext) -> ViewLimits {
         let e_limits = self.subject.limits(ctx);
+        let min = Point::new(
+            e_limits.min.x.max(self.min_width),
+            e_limits.min.y.max(self.min_height),
+        );
         ViewLimits {
-            min: Point::new(
-                e_limits.min.x.max(self.min_width),
-                e_limits.min.y.max(self.min_height),
-            ),
-            max: e_limits.max,
+            min,
+            max: Point::new(e_limits.max.x.max(min.x), e_limits.max.y.max(min.y)),
         }
     }
 
-    fn draw(&self, ctx: &Context) {
-        self.subject.draw(ctx);
+    fn stretch(&self) -> ViewStretch {
+        self.subject.stretch()
     }
 
-    fn draw_overlay(&self, ctx: &Context) {
-        self.subject.draw_overlay(ctx);
-    }
-
-    fn layout(&mut self, ctx: &Context) {
-        self.subject.layout(ctx);
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        self.subject.hit_test(ctx, p, leaf, control)
-    }
-
-    fn wants_control(&self) -> bool {
-        self.subject.wants_control()
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.handle_click(ctx, btn)
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
-        self.subject.handle_drag(ctx, btn);
-    }
-
-    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.handle_key(ctx, k)
-    }
-
-    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.handle_text(ctx, info)
-    }
-
-    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.handle_scroll(ctx, dir, p)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.subject.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.subject.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.subject.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.subject.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.subject.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.subject.focus()
-    }
-
-    fn clear_focus(&self) {
-        self.subject.clear_focus();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    forward_to_subject!();
+    forward_to_subject_mut!();
 }
 
 /// Maximum size constraint element.
@@ -278,90 +112,22 @@ impl<S: Element> MaxSize<S> {
 impl<S: Element + 'static> Element for MaxSize<S> {
     fn limits(&self, ctx: &BasicContext) -> ViewLimits {
         let e_limits = self.subject.limits(ctx);
+        let max = Point::new(
+            e_limits.max.x.min(self.max_width),
+            e_limits.max.y.min(self.max_height),
+        );
         ViewLimits {
-            min: e_limits.min,
-            max: Point::new(
-                e_limits.max.x.min(self.max_width),
-                e_limits.max.y.min(self.max_height),
-            ),
+            min: Point::new(e_limits.min.x.min(max.x), e_limits.min.y.min(max.y)),
+            max,
         }
     }
 
-    fn draw(&self, ctx: &Context) {
-        self.subject.draw(ctx);
+    fn stretch(&self) -> ViewStretch {
+        self.subject.stretch()
     }
 
-    fn draw_overlay(&self, ctx: &Context) {
-        self.subject.draw_overlay(ctx);
-    }
-
-    fn layout(&mut self, ctx: &Context) {
-        self.subject.layout(ctx);
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        self.subject.hit_test(ctx, p, leaf, control)
-    }
-
-    fn wants_control(&self) -> bool {
-        self.subject.wants_control()
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.handle_click(ctx, btn)
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
-        self.subject.handle_drag(ctx, btn);
-    }
-
-    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.handle_key(ctx, k)
-    }
-
-    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.handle_text(ctx, info)
-    }
-
-    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.handle_scroll(ctx, dir, p)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.subject.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.subject.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.subject.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.subject.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.subject.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.subject.focus()
-    }
-
-    fn clear_focus(&self) {
-        self.subject.clear_focus();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    forward_to_subject!();
+    forward_to_subject_mut!();
 }
 
 /// Stretch factor element.
@@ -397,81 +163,8 @@ impl<S: Element + 'static> Element for Stretch<S> {
         self.stretch
     }
 
-    fn draw(&self, ctx: &Context) {
-        self.subject.draw(ctx);
-    }
-
-    fn draw_overlay(&self, ctx: &Context) {
-        self.subject.draw_overlay(ctx);
-    }
-
-    fn layout(&mut self, ctx: &Context) {
-        self.subject.layout(ctx);
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        self.subject.hit_test(ctx, p, leaf, control)
-    }
-
-    fn wants_control(&self) -> bool {
-        self.subject.wants_control()
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.handle_click(ctx, btn)
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
-        self.subject.handle_drag(ctx, btn);
-    }
-
-    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.handle_key(ctx, k)
-    }
-
-    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.handle_text(ctx, info)
-    }
-
-    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.handle_scroll(ctx, dir, p)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.subject.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.subject.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.subject.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.subject.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.subject.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.subject.focus()
-    }
-
-    fn clear_focus(&self) {
-        self.subject.clear_focus();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    forward_to_subject!();
+    forward_to_subject_mut!();
 }
 
 // Convenience functions

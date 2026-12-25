@@ -3,7 +3,7 @@ members = ["xtask"]
 
 [package]
 name = "mkgraphic"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 description = "A Rust port of the cycfi/elements GUI framework"
 license = "MIT"
@@ -54,7 +54,10 @@ windows = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
     "Win32_System_Threading",

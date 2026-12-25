@@ -25,6 +25,7 @@
 //! [`append_response`]: ChatHistory::append_response
 
 use super::context::{BasicContext, Context};
+use super::scroll::{draw_vertical_scrollbar, scroll_vertically};
 use super::{Element, ViewLimits, ViewStretch};
 use crate::support::canvas::Canvas;
 use crate::support::color::Color;
@@ -33,7 +34,6 @@ use crate::support::math;
 use crate::support::point::Point;
 use crate::support::rect::Rect;
 use crate::support::theme::get_theme;
-use std::any::Any;
 use std::sync::RwLock;
 
 /// Who sent a [`ChatMessage`] -- controls bubble alignment and color.
@@ -534,30 +534,6 @@ impl ChatHistory {
             }
         }
     }
-
-    fn draw_scrollbar(&self, ctx: &Context, total_height: f32, visible_height: f32) {
-        if total_height <= visible_height {
-            return;
-        }
-
-        let theme = get_theme();
-        let scroll = *self.scroll_offset.read().unwrap();
-
-        let scrollbar_height = (visible_height / total_height * visible_height).max(20.0);
-        let scrollbar_y =
-            scroll / (total_height - visible_height) * (visible_height - scrollbar_height);
-
-        let scrollbar_rect = Rect::new(
-            ctx.bounds.right - 8.0,
-            ctx.bounds.top + scrollbar_y,
-            ctx.bounds.right - 2.0,
-            ctx.bounds.top + scrollbar_y + scrollbar_height,
-        );
-
-        let mut canvas = ctx.canvas.borrow_mut();
-        canvas.fill_style(theme.scrollbar_color);
-        canvas.fill_round_rect(scrollbar_rect, 3.0);
-    }
 }
 
 impl Default for ChatHistory {
@@ -600,26 +576,11 @@ impl Element for ChatHistory {
             canvas.restore();
         }
 
-        self.draw_scrollbar(ctx, total_height, visible_height);
+        let scroll = *self.scroll_offset.read().unwrap();
+        draw_vertical_scrollbar(ctx, scroll, total_height);
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!();
 
     fn scroll(&mut self, ctx: &Context, dir: Point, p: Point) -> bool {
         self.handle_scroll(ctx, dir, p)
@@ -634,34 +595,8 @@ impl Element for ChatHistory {
         // `total_height` as a side effect -- see `layout_messages`'s doc
         // comment.
         let (_, total_height) = self.layout_messages(ctx);
-        let visible_height = ctx.bounds.height();
-
-        if total_height <= visible_height {
-            return false;
-        }
-
         let mut scroll = self.scroll_offset.write().unwrap();
-        *scroll = (*scroll - dir.y * 20.0)
-            .min(total_height - visible_height)
-            .max(0.0);
-
-        true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+        scroll_vertically(ctx, &mut scroll, total_height, dir)
     }
 }
 

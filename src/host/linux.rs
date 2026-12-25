@@ -30,9 +30,7 @@ use super::CloseBehavior;
 use crate::element::context::Context;
 use crate::element::ElementPtr;
 use crate::support::canvas::Canvas;
-use crate::support::color::Color;
 use crate::support::point::{Extent, Point};
-use crate::support::rect::Rect;
 use crate::view::{KeyAction, KeyCode, KeyInfo, MouseButton, MouseButtonKind, TextInfo, View};
 
 /// Translates an X11 keycode to our KeyCode enum.
@@ -183,19 +181,7 @@ fn with_content_context(state: &WindowState, f: impl FnOnce(&ElementPtr, &Contex
         return;
     };
     let size = *state.size.borrow();
-    let bounds = Rect {
-        left: 0.0,
-        top: 0.0,
-        right: size.x,
-        bottom: size.y,
-    };
-    let Some(dummy_canvas) = Canvas::new(1, 1) else {
-        return;
-    };
-    let canvas_cell = RefCell::new(dummy_canvas);
-    let temp_view = View::new(size);
-    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-    f(content, &ctx);
+    super::with_event_context(size, |ctx| f(content, ctx));
 }
 
 /// Renders `state`'s content and blits it to `xid`.
@@ -228,32 +214,7 @@ fn paint(conn: &RustConnection, xid: Window, state: &WindowState) {
         return;
     };
 
-    canvas.clear(Color::new(0.2, 0.2, 0.2, 1.0));
-    canvas.reset_transform();
-
-    let content_ref = state.content.borrow();
-    if let Some(ref content) = *content_ref {
-        let bounds = Rect {
-            left: 0.0,
-            top: 0.0,
-            right: logical_size.x,
-            bottom: logical_size.y,
-        };
-
-        let temp_view = View::new(logical_size);
-        let temp_canvas = std::mem::replace(canvas, Canvas::new(1, 1).unwrap());
-        let canvas_cell = RefCell::new(temp_canvas);
-        let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-        // See `host::macos`'s identical fix: overlays need a genuinely
-        // separate second pass over the whole tree, not one embedded in
-        // `draw` (element::tile::VTile::draw_overlay's doc comment).
-        content.draw(&ctx);
-        content.draw_overlay(&ctx);
-
-        *canvas = canvas_cell.into_inner();
-    }
-    drop(content_ref);
+    super::render_content(canvas, state.content.borrow().as_ref(), logical_size, 1.0);
 
     blit_to_window(conn, xid, state, canvas, width, height);
 }
@@ -279,7 +240,7 @@ fn blit_to_window(
     let src = canvas.pixmap().data();
 
     let mut packed = vec![0u8; width as usize * height as usize * bytes_per_pixel];
-    for (i, px) in src.chunks_exact(4).enumerate() {
+    for (i, px) in src.as_chunks::<4>().0.iter().enumerate() {
         let (r, g, b) = (px[0], px[1], px[2]);
         let out = &mut packed[i * bytes_per_pixel..(i + 1) * bytes_per_pixel];
         if state.msb_first {
@@ -827,6 +788,15 @@ impl LinuxWindow {
             view: Some(View::new(size)),
             state,
         })
+    }
+
+    /// Returns whether the window is shown.
+    pub fn is_visible(&self) -> bool {
+        self.conn
+            .get_window_attributes(self.window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|attributes| attributes.map_state != MapState::UNMAPPED)
     }
 
     /// Shows the window.

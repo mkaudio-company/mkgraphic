@@ -1,6 +1,7 @@
 //! Font handling and text metrics.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Font weight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,7 +60,7 @@ pub enum FontStretch {
 }
 
 /// A font descriptor.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Font {
     family: String,
     weight: FontWeight,
@@ -166,6 +167,12 @@ impl FontDatabase {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         Self { db }
+    }
+
+    /// Returns the system fonts, which are loaded once for the whole process.
+    pub fn system() -> &'static Self {
+        static SYSTEM: OnceLock<FontDatabase> = OnceLock::new();
+        SYSTEM.get_or_init(Self::with_system_fonts)
     }
 
     /// Loads a font from a file.

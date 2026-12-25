@@ -21,8 +21,8 @@ use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSCursor, NSEvent, NSGraphicsContext, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSSavePanel, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSSavePanel, NSScreen, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSPoint, NSRect, NSSize, NSString, NSTimer,
@@ -33,9 +33,7 @@ use super::{CloseBehavior, Window};
 use crate::element::context::Context;
 use crate::element::ElementPtr;
 use crate::support::canvas::Canvas;
-use crate::support::color::Color;
 use crate::support::point::{Extent, Point};
-use crate::support::rect::Rect;
 use crate::view::{modifiers, CursorType, KeyCode, MouseButton, MouseButtonKind, View};
 
 /// Converts NSPoint to our Point type.
@@ -947,6 +945,21 @@ declare_class!(
             self.handle_mouse_drag(event);
         }
 
+        #[method(otherMouseDown:)]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, true);
+        }
+
+        #[method(otherMouseUp:)]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            self.handle_mouse_event(event, false);
+        }
+
+        #[method(otherMouseDragged:)]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.handle_mouse_drag(event);
+        }
+
         #[method(scrollWheel:)]
         fn scroll_wheel(&self, event: &NSEvent) {
             self.handle_scroll(event);
@@ -1007,48 +1020,7 @@ declare_class!(
             // Draw content and blit to screen
             let mut canvas_opt = ivars.canvas.borrow_mut();
             if let Some(ref mut canvas) = *canvas_opt {
-                // Clear with dark background
-                canvas.clear(Color::new(0.2, 0.2, 0.2, 1.0));
-
-                // Establish the HiDPI base scale so element drawing (which
-                // operates entirely in logical points) rasterizes across the
-                // full physical pixel resolution of the canvas.
-                canvas.reset_transform();
-                canvas.scale(scale, scale);
-
-                // Draw elements if we have content
-                let content_ref = ivars.content.borrow();
-                if let Some(ref content) = *content_ref {
-                    let bounds = Rect {
-                        left: 0.0,
-                        top: 0.0,
-                        right: size.x,
-                        bottom: size.y,
-                    };
-
-                    // Create a temporary view for the context
-                    let mut temp_view = View::new(size);
-                    temp_view.set_scale(scale);
-
-                    // We need to temporarily move the canvas into a RefCell for the Context
-                    // Take canvas out, wrap in RefCell, draw, then put back
-                    let temp_canvas = std::mem::replace(canvas, Canvas::new(1, 1).unwrap());
-                    let canvas_cell = RefCell::new(temp_canvas);
-
-                    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-                    // Draw the content element, then every overlay (an
-                    // expanded dropdown popup, etc.) in a genuinely separate
-                    // second pass over the *whole* tree -- not embedded in
-                    // `draw` itself, which was a real bug for any overlay
-                    // nested more than one level deep (see
-                    // `element::tile::VTile::draw_overlay`'s doc comment).
-                    content.draw(&ctx);
-                    content.draw_overlay(&ctx);
-
-                    // Get the canvas back
-                    *canvas = canvas_cell.into_inner();
-                }
+                super::render_content(canvas, ivars.content.borrow().as_ref(), size, scale);
 
                 // Blit to screen. `size` (points) is the destination rect;
                 // the canvas holds `pixel_width x pixel_height` physical
@@ -1086,234 +1058,110 @@ impl MKView {
         *self.ivars().size.borrow_mut() = size;
     }
 
-    fn handle_mouse_event(&self, event: &NSEvent, down: bool) {
-        unsafe {
-            // Get the mouse location in view coordinates
-            let location_in_window = event.locationInWindow();
-            let location = self.convertPoint_fromView(location_in_window, None);
-            let pos = ns_point_to_point(location);
-
-            // Determine which button
-            let button_number = event.buttonNumber();
-            let button_kind = match button_number {
-                0 => MouseButtonKind::Left,
-                1 => MouseButtonKind::Right,
-                2 => MouseButtonKind::Middle,
-                _ => MouseButtonKind::Left,
-            };
-
-            // Create MouseButton event
-            let mouse_btn = MouseButton {
-                down,
-                click_count: event.clickCount() as i32,
-                button: button_kind,
-                modifiers: translate_flags(event.modifierFlags().bits()),
-                pos,
-            };
-
-            // Forward to content element
-            let ivars = self.ivars();
-            let size = *ivars.size.borrow();
-            let content_ref = ivars.content.borrow();
-
-            if let Some(ref content) = *content_ref {
-                let bounds = Rect {
-                    left: 0.0,
-                    top: 0.0,
-                    right: size.x,
-                    bottom: size.y,
-                };
-
-                // Create a dummy canvas for the context
-                if let Some(dummy_canvas) = Canvas::new(1, 1) {
-                    let canvas_cell = RefCell::new(dummy_canvas);
-                    let temp_view = View::new(size);
-                    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-                    // Clear focus from all elements on mouse down first. This
-                    // ensures text boxes lose focus when clicking elsewhere -
-                    // and, critically, runs *before* dispatching the click so
-                    // that if the click lands on a focusable control (e.g. a
-                    // TextBox), that control's own re-focus in handle_click
-                    // below isn't immediately wiped out afterward.
-                    if down {
-                        content.clear_focus();
-                    }
-
-                    let handled = content.handle_click(&ctx, mouse_btn);
-
-                    // Trigger redraw
-                    self.setNeedsDisplay(true);
-                }
+    /// Passes an event to the content element, and triggers a redraw if `f`
+    /// returns true.
+    fn dispatch(&self, f: impl FnOnce(&ElementPtr, &Context) -> bool) {
+        let ivars = self.ivars();
+        // Not borrowed while the content handles the event, since that may set
+        // another content or resize the window.
+        let size = *ivars.size.borrow();
+        let Some(content) = ivars.content.borrow().clone() else {
+            return;
+        };
+        if super::with_event_context(size, |ctx| f(&content, ctx)) == Some(true) {
+            unsafe {
+                self.setNeedsDisplay(true);
             }
         }
+    }
+
+    /// Returns the location of a mouse event in view coordinates.
+    fn event_position(&self, event: &NSEvent) -> Point {
+        let location = unsafe { event.locationInWindow() };
+        ns_point_to_point(self.convertPoint_fromView(location, None))
+    }
+
+    fn mouse_button(&self, event: &NSEvent, down: bool, click_count: i32) -> MouseButton {
+        let button = match unsafe { event.buttonNumber() } {
+            1 => MouseButtonKind::Right,
+            2 => MouseButtonKind::Middle,
+            _ => MouseButtonKind::Left,
+        };
+        MouseButton {
+            down,
+            click_count,
+            button,
+            modifiers: translate_flags(unsafe { event.modifierFlags() }.bits()),
+            pos: self.event_position(event),
+        }
+    }
+
+    fn handle_mouse_event(&self, event: &NSEvent, down: bool) {
+        let click_count = unsafe { event.clickCount() } as i32;
+        let btn = self.mouse_button(event, down, click_count);
+        self.dispatch(|content, ctx| {
+            // Clear focus from all elements on mouse down first. This
+            // ensures text boxes lose focus when clicking elsewhere -
+            // and, critically, runs *before* dispatching the click so
+            // that if the click lands on a focusable control (e.g. a
+            // TextBox), that control's own re-focus in handle_click
+            // below isn't immediately wiped out afterward.
+            if down {
+                content.clear_focus();
+            }
+            content.handle_click(ctx, btn);
+            true
+        });
     }
 
     fn handle_mouse_drag(&self, event: &NSEvent) {
-        unsafe {
-            let location_in_window = event.locationInWindow();
-            let location = self.convertPoint_fromView(location_in_window, None);
-            let pos = ns_point_to_point(location);
-
-            let button_number = event.buttonNumber();
-            let button_kind = match button_number {
-                0 => MouseButtonKind::Left,
-                1 => MouseButtonKind::Right,
-                2 => MouseButtonKind::Middle,
-                _ => MouseButtonKind::Left,
-            };
-
-            let mouse_btn = MouseButton {
-                down: true,
-                click_count: 1,
-                button: button_kind,
-                modifiers: translate_flags(event.modifierFlags().bits()),
-                pos,
-            };
-
-            let ivars = self.ivars();
-            let size = *ivars.size.borrow();
-
-            // For drag, we need mutable access to the content
-            // We use a RwLock pattern here through the ElementPtr (Arc<RwLock<dyn Element>>)
-            let content_ref = ivars.content.borrow();
-            if let Some(ref content) = *content_ref {
-                let bounds = Rect {
-                    left: 0.0,
-                    top: 0.0,
-                    right: size.x,
-                    bottom: size.y,
-                };
-
-                if let Some(dummy_canvas) = Canvas::new(1, 1) {
-                    let canvas_cell = RefCell::new(dummy_canvas);
-                    let temp_view = View::new(size);
-                    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-                    // Call handle_drag on the content (immutable version)
-                    content.handle_drag(&ctx, mouse_btn);
-                    self.setNeedsDisplay(true);
-                }
-            }
-        }
+        let btn = self.mouse_button(event, true, 1);
+        self.dispatch(|content, ctx| {
+            content.handle_drag(ctx, btn);
+            true
+        });
     }
 
     fn handle_scroll(&self, event: &NSEvent) {
-        unsafe {
-            let location_in_window = event.locationInWindow();
-            let location = self.convertPoint_fromView(location_in_window, None);
-            let pos = ns_point_to_point(location);
-
-            let delta_x = event.scrollingDeltaX() as f32;
-            let delta_y = event.scrollingDeltaY() as f32;
-            let dir = Point::new(delta_x, delta_y);
-
-            let ivars = self.ivars();
-            let size = *ivars.size.borrow();
-            let content_ref = ivars.content.borrow();
-
-            if let Some(ref content) = *content_ref {
-                let bounds = Rect {
-                    left: 0.0,
-                    top: 0.0,
-                    right: size.x,
-                    bottom: size.y,
-                };
-
-                if let Some(dummy_canvas) = Canvas::new(1, 1) {
-                    let canvas_cell = RefCell::new(dummy_canvas);
-                    let temp_view = View::new(size);
-                    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-                    if content.handle_scroll(&ctx, dir, pos) {
-                        self.setNeedsDisplay(true);
-                    }
-                }
-            }
-        }
+        let pos = self.event_position(event);
+        let dir = unsafe {
+            Point::new(
+                event.scrollingDeltaX() as f32,
+                event.scrollingDeltaY() as f32,
+            )
+        };
+        self.dispatch(|content, ctx| content.handle_scroll(ctx, dir, pos));
     }
 
     fn handle_key_event(&self, event: &NSEvent, down: bool) {
-        unsafe {
-            use crate::view::{KeyAction, KeyInfo};
+        use crate::view::{KeyAction, KeyInfo, TextInfo};
 
-            let keycode = event.keyCode();
-            let key = translate_key(keycode);
-            let modifiers = translate_flags(event.modifierFlags().bits());
+        let modifiers = translate_flags(unsafe { event.modifierFlags() }.bits());
+        let action = if down {
+            KeyAction::Press
+        } else {
+            KeyAction::Release
+        };
+        let key_info = KeyInfo {
+            key: translate_key(unsafe { event.keyCode() }),
+            action,
+            modifiers,
+        };
+        self.dispatch(|content, ctx| content.handle_key(ctx, key_info));
 
-            let action = if down {
-                KeyAction::Press
-            } else {
-                KeyAction::Release
-            };
-
-            let key_info = KeyInfo {
-                key,
-                action,
-                modifiers,
-            };
-
-            let ivars = self.ivars();
-            let size = *ivars.size.borrow();
-            let content_ref = ivars.content.borrow();
-
-            if let Some(ref content) = *content_ref {
-                let bounds = Rect {
-                    left: 0.0,
-                    top: 0.0,
-                    right: size.x,
-                    bottom: size.y,
+        // Also handle text input for keyDown events
+        if down {
+            let characters = unsafe { event.characters() }.map(|text| text.to_string());
+            for codepoint in characters.unwrap_or_default().chars() {
+                // Skip control characters
+                if codepoint.is_control() && codepoint != '\n' && codepoint != '\t' {
+                    continue;
+                }
+                let info = TextInfo {
+                    codepoint,
+                    modifiers,
                 };
-
-                if let Some(dummy_canvas) = Canvas::new(1, 1) {
-                    let canvas_cell = RefCell::new(dummy_canvas);
-                    let temp_view = View::new(size);
-                    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-                    if content.handle_key(&ctx, key_info) {
-                        self.setNeedsDisplay(true);
-                    }
-                }
-            }
-
-            // Also handle text input for keyDown events
-            if down {
-                if let Some(characters) = event.characters() {
-                    let text: String = characters.to_string();
-                    if !text.is_empty() {
-                        for c in text.chars() {
-                            // Skip control characters
-                            if c.is_control() && c != '\n' && c != '\t' {
-                                continue;
-                            }
-
-                            let text_info = crate::view::TextInfo {
-                                codepoint: c,
-                                modifiers,
-                            };
-
-                            let content_ref = ivars.content.borrow();
-                            if let Some(ref content) = *content_ref {
-                                let bounds = Rect {
-                                    left: 0.0,
-                                    top: 0.0,
-                                    right: size.x,
-                                    bottom: size.y,
-                                };
-
-                                if let Some(dummy_canvas) = Canvas::new(1, 1) {
-                                    let canvas_cell = RefCell::new(dummy_canvas);
-                                    let temp_view = View::new(size);
-                                    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-                                    if content.handle_text(&ctx, text_info) {
-                                        self.setNeedsDisplay(true);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                self.dispatch(|content, ctx| content.handle_text(ctx, info));
             }
         }
     }
@@ -1513,18 +1361,50 @@ impl MacOSWindow {
         self.window.setTitle(&title_str);
     }
 
-    /// Returns the window size.
+    /// Returns the size of the window's content.
     pub fn size(&self) -> Extent {
-        let frame = self.window.frame();
-        ns_size_to_extent(frame.size)
+        ns_size_to_extent(self.mk_view.frame().size)
     }
 
-    /// Sets the window size.
+    /// Sets the size of the window's content.
     pub fn set_size(&self, size: Extent) {
-        let mut frame = self.window.frame();
-        frame.size = extent_to_ns_size(size);
-        self.window.setFrame_display(frame, true);
+        self.window.setContentSize(extent_to_ns_size(size));
         self.mk_view.set_size(size);
+    }
+
+    /// Limits the size that the user can give to the window's content.
+    pub fn set_size_limits(&self, min: Option<Extent>, max: Option<Extent>) {
+        unsafe {
+            if let Some(min) = min {
+                self.window.setContentMinSize(extent_to_ns_size(min));
+            }
+            if let Some(max) = max {
+                self.window.setContentMaxSize(extent_to_ns_size(max));
+            }
+        }
+    }
+
+    /// Moves the top left corner of the window to `position`, counted from the
+    /// top left corner of the main screen, or centers the window.
+    pub fn set_position(&self, position: super::WindowPosition) {
+        let center = super::WindowPosition::center();
+        if (position.x, position.y) == (center.x, center.y) {
+            self.window.center();
+            return;
+        }
+        // The first screen is the one that global coordinates start from, at
+        // its bottom left corner.
+        let screens = NSScreen::screens(MainThreadMarker::from(&*self.window));
+        if let Some(screen) = screens.first() {
+            let top = screen.frame().size.height - position.y as f64;
+            let corner = NSPoint::new(position.x as f64, top);
+            self.window.setFrameTopLeftPoint(corner);
+        }
+    }
+
+    /// Returns whether the window is on the screen.
+    pub fn is_visible(&self) -> bool {
+        self.window.isVisible()
     }
 
     /// Sets the window content.

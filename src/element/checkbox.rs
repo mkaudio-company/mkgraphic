@@ -533,23 +533,7 @@ impl Element for RadioButton {
         self.draw_label(ctx);
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!(CheckboxState::Disabled => CheckboxState::Normal);
 
     fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
         if !self.enabled || btn.button != MouseButtonKind::Left {
@@ -603,28 +587,6 @@ impl Element for RadioButton {
         }
 
         true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-        let mut radio_state = self.state.write().unwrap();
-        if !state {
-            *radio_state = CheckboxState::Disabled;
-        } else if *radio_state == CheckboxState::Disabled {
-            *radio_state = CheckboxState::Normal;
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

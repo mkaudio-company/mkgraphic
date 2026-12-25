@@ -7,14 +7,24 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::mem::size_of;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, ScreenToClient, StretchDIBits, UpdateWindow, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -25,22 +35,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM,
-    IDC_SIZENS, IDC_SIZEWE, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_CROSS,
+    IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
+    WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use super::CloseBehavior;
 use crate::element::context::Context;
 use crate::element::ElementPtr;
 use crate::support::canvas::Canvas;
-use crate::support::color::Color;
 use crate::support::point::{Extent, Point};
-use crate::support::rect::Rect;
 use crate::view::{
     CursorType, KeyAction, KeyCode, KeyInfo, MouseButton, MouseButtonKind, TextInfo, View,
 };
@@ -219,19 +227,7 @@ fn with_content_context(state: &WindowState, f: impl FnOnce(&ElementPtr, &Contex
         return;
     };
     let size = *state.size.borrow();
-    let bounds = Rect {
-        left: 0.0,
-        top: 0.0,
-        right: size.x,
-        bottom: size.y,
-    };
-    let Some(dummy_canvas) = Canvas::new(1, 1) else {
-        return;
-    };
-    let canvas_cell = RefCell::new(dummy_canvas);
-    let temp_view = View::new(size);
-    let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-    f(content, &ctx);
+    super::with_event_context(size, |ctx| f(content, ctx));
 }
 
 fn mouse_button_kind(msg: u32) -> MouseButtonKind {
@@ -463,39 +459,7 @@ fn paint(hwnd: HWND, state: &WindowState) {
             return;
         };
 
-        canvas.clear(Color::new(0.2, 0.2, 0.2, 1.0));
-
-        // Establish the HiDPI base scale, same role as on macOS: element
-        // drawing operates entirely in logical points, so the canvas'
-        // transform must scale that up to fill its physical-pixel buffer.
-        canvas.reset_transform();
-        canvas.scale(scale, scale);
-
-        let content_ref = state.content.borrow();
-        if let Some(ref content) = *content_ref {
-            let bounds = Rect {
-                left: 0.0,
-                top: 0.0,
-                right: logical_size.x,
-                bottom: logical_size.y,
-            };
-
-            let mut temp_view = View::new(logical_size);
-            temp_view.set_scale(scale);
-
-            let temp_canvas = std::mem::replace(canvas, Canvas::new(1, 1).unwrap());
-            let canvas_cell = RefCell::new(temp_canvas);
-            let ctx = Context::new(&temp_view, &canvas_cell, bounds);
-
-            // See `host::macos`'s identical fix: overlays need a genuinely
-            // separate second pass over the whole tree, not one embedded in
-            // `draw` (element::tile::VTile::draw_overlay's doc comment).
-            content.draw(&ctx);
-            content.draw_overlay(&ctx);
-
-            *canvas = canvas_cell.into_inner();
-        }
-        drop(content_ref);
+        super::render_content(canvas, state.content.borrow().as_ref(), logical_size, scale);
 
         blit_to_window(hwnd, canvas, pixel_width, pixel_height);
     }
@@ -518,7 +482,12 @@ unsafe fn blit_to_window(hwnd: HWND, canvas: &Canvas, width: u32, height: u32) {
     // pixel into a scratch buffer rather than fight GDI's channel order.
     let src = canvas.pixmap().data();
     let mut bgra = vec![0u8; src.len()];
-    for (chunk_in, chunk_out) in src.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+    for (chunk_in, chunk_out) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra.as_chunks_mut::<4>().0)
+    {
         chunk_out[0] = chunk_in[2];
         chunk_out[1] = chunk_in[1];
         chunk_out[2] = chunk_in[0];
@@ -781,6 +750,11 @@ impl WindowsWindow {
         }
     }
 
+    /// Returns whether the window is shown.
+    pub fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
     /// Returns the window size.
     pub fn size(&self) -> Extent {
         unsafe {
@@ -874,5 +848,69 @@ impl WindowsWindow {
     /// Returns the window handle.
     pub fn handle(&self) -> HWND {
         self.hwnd
+    }
+}
+
+/// The clipboard, open for the current thread until this is dropped.
+struct OpenedClipboard;
+
+impl OpenedClipboard {
+    fn open() -> Option<Self> {
+        unsafe { OpenClipboard(None) }.ok().map(|()| Self)
+    }
+}
+
+impl Drop for OpenedClipboard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// Reads the clipboard's plain text, see [`super::get_clipboard`].
+pub fn get_clipboard() -> String {
+    let Some(_clipboard) = OpenedClipboard::open() else {
+        return String::new();
+    };
+    unsafe {
+        let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0.into()) else {
+            return String::new();
+        };
+        let memory = HGLOBAL(handle.0 as *mut _);
+        let data = GlobalLock(memory) as *const u16;
+        if data.is_null() {
+            return String::new();
+        }
+        // The text ends with a zero, which some programs leave out.
+        let capacity = GlobalSize(memory) / size_of::<u16>();
+        let data = std::slice::from_raw_parts(data, capacity);
+        let len = data.iter().position(|&c| c == 0).unwrap_or(capacity);
+        let text = String::from_utf16_lossy(&data[..len]);
+        let _ = GlobalUnlock(memory);
+        text
+    }
+}
+
+/// Replaces the contents of the clipboard, see [`super::set_clipboard`].
+pub fn set_clipboard(text: &str) {
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let Some(_clipboard) = OpenedClipboard::open() else {
+        return;
+    };
+    unsafe {
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>()) else {
+            return;
+        };
+        let data = GlobalLock(memory) as *mut u16;
+        if !data.is_null() {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
+            let _ = GlobalUnlock(memory);
+            // From here on the memory belongs to the system.
+            if EmptyClipboard().is_ok()
+                && SetClipboardData(CF_UNICODETEXT.0.into(), HANDLE(memory.0 as isize)).is_ok()
+            {
+                return;
+            }
+        }
+        let _ = GlobalFree(memory);
     }
 }

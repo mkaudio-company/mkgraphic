@@ -3,9 +3,11 @@
 use super::context::{BasicContext, Context};
 use super::{Element, ElementPtr, FocusRequest, ViewLimits};
 use crate::support::point::Point;
-use crate::support::rect::Rect;
+use crate::support::rect::{intersects, Rect};
+use crate::view::{KeyInfo, MouseButton, TextInfo};
 use std::any::Any;
 use std::collections::HashSet;
+use std::sync::RwLock;
 
 /// Storage trait for accessing elements by index.
 pub trait Storage {
@@ -68,7 +70,8 @@ pub trait CompositeBase: Element + Storage {
                 if bounds.contains(p) {
                     info.element_index = Some(i);
                     info.bounds = bounds;
-                    info.leaf_element = element.hit_test(ctx, p, true, control).is_some();
+                    let ctx = ctx.with_bounds(bounds);
+                    info.leaf_element = element.hit_test(&ctx, p, true, control).is_some();
                     if !control || element.wants_control() {
                         break;
                     }
@@ -94,8 +97,7 @@ pub trait CompositeBase: Element + Storage {
             if let Some(element) = self.at(i) {
                 let bounds = self.bounds_of(ctx, i);
                 // Check if bounds intersect with view bounds
-                if crate::support::rect::intersects(&bounds, &ctx.bounds) && !f(element, i, bounds)
-                {
+                if intersects(&bounds, &ctx.bounds) && !f(element, i, bounds) {
                     break;
                 }
             }
@@ -149,6 +151,15 @@ impl Composite {
     pub fn push(&mut self, element: ElementPtr) {
         self.children.push(element);
         self.cached_bounds.push(Rect::zero());
+    }
+
+    /// Sets the bounds that the element at the given index is drawn in.
+    ///
+    /// Elements have empty bounds until this is called.
+    pub fn set_bounds(&mut self, index: usize, bounds: Rect) {
+        if let Some(slot) = self.cached_bounds.get_mut(index) {
+            *slot = bounds;
+        }
     }
 
     /// Removes and returns the last element.
@@ -238,9 +249,8 @@ impl Element for Composite {
     fn draw(&self, ctx: &Context) {
         for (i, child) in self.children.iter().enumerate() {
             let bounds = self.bounds_of(ctx, i);
-            if crate::support::rect::intersects(&bounds, &ctx.bounds) {
-                // Would need to create a child context with the element's bounds
-                child.draw(ctx);
+            if intersects(&bounds, &ctx.bounds) {
+                child.draw(&ctx.with_bounds(bounds));
             }
         }
     }
@@ -253,7 +263,7 @@ impl Element for Composite {
         let hit = self.hit_element(ctx, p, control);
         if let Some(index) = hit.element_index {
             if let Some(child) = self.at(index) {
-                return child.hit_test(ctx, p, leaf, control);
+                return child.hit_test(&ctx.with_bounds(hit.bounds), p, leaf, control);
             }
         }
 
@@ -327,6 +337,286 @@ impl Element for Composite {
     }
 }
 
+/// The children of a container, and the way events are passed on to them.
+///
+/// This is the part that [`Tile`](super::tile::Tile), [`Grid`](super::grid::Grid)
+/// and [`Layer`](super::layer::Layer) have in common. A container works out the
+/// bounds of all its children once per event, and passes them to these methods.
+pub(super) struct Children {
+    inner: Composite,
+    /// Whether the children lie on top of each other, the last one topmost.
+    /// Events then go to the topmost child first, and each child decides by
+    /// itself whether a click or a scroll is meant for it.
+    stacked: bool,
+    /// Index of the child currently capturing mouse drag events, if any.
+    drag_capture: RwLock<Option<usize>>,
+}
+
+impl Children {
+    /// Creates the children of a container.
+    pub fn new(elements: Vec<ElementPtr>, stacked: bool) -> Self {
+        Self {
+            inner: Composite::from_vec(elements),
+            stacked,
+            drag_capture: RwLock::new(None),
+        }
+    }
+
+    /// Returns the elements.
+    pub fn elements(&self) -> &[ElementPtr] {
+        self.inner.children()
+    }
+
+    /// Returns the underlying composite.
+    pub fn composite(&self) -> &Composite {
+        &self.inner
+    }
+
+    /// Returns the underlying composite.
+    pub fn composite_mut(&mut self) -> &mut Composite {
+        &mut self.inner
+    }
+
+    /// Returns the child at `index` with its context.
+    fn at<'a>(
+        &self,
+        ctx: &Context<'a>,
+        bounds: &[Rect],
+        index: usize,
+    ) -> Option<(&dyn Element, Context<'a>)> {
+        let child = self.inner.at(index)?;
+        Some((child, ctx.with_bounds(*bounds.get(index)?)))
+    }
+
+    /// Returns the first child, in event order, for which `f` returns true.
+    fn find(
+        &self,
+        ctx: &Context,
+        bounds: &[Rect],
+        mut f: impl FnMut(&dyn Element, &Context) -> bool,
+    ) -> Option<usize> {
+        let count = self.elements().len();
+        (0..count)
+            .map(|i| if self.stacked { count - 1 - i } else { i })
+            .find(|&i| {
+                self.at(ctx, bounds, i)
+                    .is_some_and(|(child, ctx)| f(child, &ctx))
+            })
+    }
+
+    pub fn draw(&self, ctx: &Context, bounds: &[Rect]) {
+        for (child, &bounds) in self.elements().iter().zip(bounds) {
+            if intersects(&bounds, &ctx.bounds) {
+                child.draw(&ctx.with_bounds(bounds));
+            }
+        }
+    }
+
+    // Not a second pass embedded in `draw` -- that was the bug (see
+    // `mkgraphic::element::Element::draw_overlay`'s own doc comment for the
+    // intent, and this crate's memory for the root-cause writeup): a child
+    // that's itself a container would run its *entire* two-phase cycle,
+    // overlay included, to completion inside this container's own normal-
+    // pass loop, before a *later* sibling here had even drawn its normal
+    // content yet -- so that later sibling's normal paint would land on top
+    // of the earlier child's already-finished overlay. A real, global
+    // two-phase guarantee requires every container's `draw` to do *only*
+    // normal content, and a separate, later `draw_overlay` walk (driven from
+    // the root -- see `host::macos::render`/`windows`/`linux`) to run after
+    // the *entire* tree has finished its normal pass, not just this node's
+    // own children.
+    pub fn draw_overlay(&self, ctx: &Context, bounds: &[Rect]) {
+        for (child, &bounds) in self.elements().iter().zip(bounds) {
+            child.draw_overlay(&ctx.with_bounds(bounds));
+        }
+    }
+
+    /// Returns what a child reports for the given point.
+    ///
+    /// All children are asked, since some may have popups extending beyond
+    /// their bounds.
+    pub fn hit_test(
+        &self,
+        ctx: &Context,
+        bounds: &[Rect],
+        p: Point,
+        leaf: bool,
+        control: bool,
+    ) -> Option<&dyn Element> {
+        let index = self.find(ctx, bounds, |child, ctx| {
+            child.hit_test(ctx, p, leaf, control).is_some()
+        })?;
+        let (child, ctx) = self.at(ctx, bounds, index)?;
+        child.hit_test(&ctx, p, leaf, control)
+    }
+
+    pub fn handle_click(&self, ctx: &Context, bounds: &[Rect], btn: MouseButton) -> bool {
+        // On release, deliver to whichever child captured the drag, regardless
+        // of whether the pointer is still within that child's bounds.
+        if !btn.down {
+            let captured = self.drag_capture.write().unwrap().take();
+            if let Some((child, ctx)) = captured.and_then(|i| self.at(ctx, bounds, i)) {
+                return child.handle_click(&ctx, btn);
+            }
+        }
+
+        let handled = self.find(ctx, bounds, |child, ctx| {
+            (self.stacked || child.hit_test(ctx, btn.pos, false, false).is_some())
+                && child.handle_click(ctx, btn)
+        });
+        if btn.down && handled.is_some() {
+            *self.drag_capture.write().unwrap() = handled;
+        }
+        handled.is_some()
+    }
+
+    pub fn handle_drag(&self, ctx: &Context, bounds: &[Rect], btn: MouseButton) {
+        // Route to the child that captured the drag on mouse-down, even if the
+        // pointer has since moved outside that child's bounds (e.g. dragging a
+        // small dial well beyond its own hit region).
+        let captured = *self.drag_capture.read().unwrap();
+        let target = captured.or_else(|| {
+            self.find(ctx, bounds, |child, ctx| {
+                child.hit_test(ctx, btn.pos, false, false).is_some()
+            })
+        });
+        if let Some((child, ctx)) = target.and_then(|i| self.at(ctx, bounds, i)) {
+            child.handle_drag(&ctx, btn);
+        }
+    }
+
+    pub fn handle_key(&self, ctx: &Context, bounds: &[Rect], k: KeyInfo) -> bool {
+        self.find(ctx, bounds, |child, ctx| child.handle_key(ctx, k))
+            .is_some()
+    }
+
+    pub fn handle_text(&self, ctx: &Context, bounds: &[Rect], info: TextInfo) -> bool {
+        self.find(ctx, bounds, |child, ctx| child.handle_text(ctx, info))
+            .is_some()
+    }
+
+    pub fn handle_scroll(&self, ctx: &Context, bounds: &[Rect], dir: Point, p: Point) -> bool {
+        self.find(ctx, bounds, |child, ctx| {
+            (self.stacked || child.hit_test(ctx, p, false, false).is_some())
+                && child.handle_scroll(ctx, dir, p)
+        })
+        .is_some()
+    }
+
+    pub fn clear_focus(&self) {
+        for child in self.elements() {
+            child.clear_focus();
+        }
+    }
+}
+
+/// Implements the methods of [`Element`] that a container passes on to its
+/// `children`, a [`Children`], with the bounds that `self.child_bounds(ctx)`
+/// returns. Also implements [`Storage`] for the container.
+macro_rules! container {
+    (impl[$($generics:tt)*] for $type:ty { $($items:tt)* }) => {
+        impl<$($generics)*> Storage for $type {
+            fn len(&self) -> usize {
+                self.children.elements().len()
+            }
+
+            fn at(&self, index: usize) -> Option<&dyn Element> {
+                self.children.composite().at(index)
+            }
+
+            fn at_mut(&mut self, index: usize) -> Option<&mut dyn Element> {
+                self.children.composite_mut().at_mut(index)
+            }
+        }
+
+        impl<$($generics)*> Element for $type {
+            $($items)*
+
+            fn draw(&self, ctx: &Context) {
+                self.children.draw(ctx, &self.child_bounds(ctx));
+            }
+
+            fn draw_overlay(&self, ctx: &Context) {
+                self.children.draw_overlay(ctx, &self.child_bounds(ctx));
+            }
+
+            fn hit_test(
+                &self,
+                ctx: &Context,
+                p: Point,
+                leaf: bool,
+                control: bool,
+            ) -> Option<&dyn Element> {
+                self.children
+                    .hit_test(ctx, &self.child_bounds(ctx), p, leaf, control)
+                    .or_else(|| (!leaf && ctx.bounds.contains(p)).then_some(self as &dyn Element))
+            }
+
+            fn handle_click(&self, ctx: &Context, btn: $crate::view::MouseButton) -> bool {
+                self.children.handle_click(ctx, &self.child_bounds(ctx), btn)
+            }
+
+            fn handle_drag(&self, ctx: &Context, btn: $crate::view::MouseButton) {
+                self.children.handle_drag(ctx, &self.child_bounds(ctx), btn);
+            }
+
+            fn handle_key(&self, ctx: &Context, k: $crate::view::KeyInfo) -> bool {
+                self.children.handle_key(ctx, &self.child_bounds(ctx), k)
+            }
+
+            fn handle_text(&self, ctx: &Context, info: $crate::view::TextInfo) -> bool {
+                self.children.handle_text(ctx, &self.child_bounds(ctx), info)
+            }
+
+            fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
+                self.children.handle_scroll(ctx, &self.child_bounds(ctx), dir, p)
+            }
+
+            fn wants_control(&self) -> bool {
+                self.children.composite().wants_control()
+            }
+
+            fn is_enabled(&self) -> bool {
+                self.children.composite().is_enabled()
+            }
+
+            fn enable(&mut self, state: bool) {
+                self.children.composite_mut().enable(state);
+            }
+
+            fn wants_focus(&self) -> bool {
+                self.children.composite().wants_focus()
+            }
+
+            fn begin_focus(&mut self, req: $crate::element::FocusRequest) {
+                self.children.composite_mut().begin_focus(req);
+            }
+
+            fn end_focus(&mut self) -> bool {
+                self.children.composite_mut().end_focus()
+            }
+
+            fn focus(&self) -> Option<&dyn Element> {
+                self.children.composite().focus()
+            }
+
+            fn clear_focus(&self) {
+                self.children.clear_focus();
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+    };
+}
+
+pub(super) use container;
+
 /// A fixed-size array composite.
 pub struct ArrayComposite<const N: usize> {
     children: [Option<ElementPtr>; N],
@@ -350,6 +640,15 @@ impl<const N: usize> ArrayComposite<N> {
     pub fn set(&mut self, index: usize, element: ElementPtr) {
         if index < N {
             self.children[index] = Some(element);
+        }
+    }
+
+    /// Sets the bounds that the element at the given index is drawn in.
+    ///
+    /// Elements have empty bounds until this is called.
+    pub fn set_bounds(&mut self, index: usize, bounds: Rect) {
+        if let Some(slot) = self.cached_bounds.get_mut(index) {
+            *slot = bounds;
         }
     }
 
@@ -397,8 +696,8 @@ impl<const N: usize> Element for ArrayComposite<N> {
         for (i, child) in self.children.iter().enumerate() {
             if let Some(child) = child {
                 let bounds = self.bounds_of(ctx, i);
-                if crate::support::rect::intersects(&bounds, &ctx.bounds) {
-                    child.draw(ctx);
+                if intersects(&bounds, &ctx.bounds) {
+                    child.draw(&ctx.with_bounds(bounds));
                 }
             }
         }

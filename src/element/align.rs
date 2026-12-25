@@ -1,13 +1,24 @@
 //! Alignment elements for positioning children within their bounds.
 
 use super::context::{BasicContext, Context};
-use super::{Element, FocusRequest, ViewLimits, FULL_EXTENT};
+use super::proxy::{forward_to_subject, forward_to_subject_mut};
+use super::{Element, ViewLimits, ViewStretch, FULL_EXTENT};
 use crate::support::point::Point;
 use crate::support::rect::Rect;
-use crate::view::{CursorTracking, KeyInfo, MouseButton, TextInfo};
-use std::any::Any;
+
+/// Position and size along one axis of an element with a minimum size of `size`,
+/// aligned within `start..end`.
+fn align_range(start: f32, end: f32, size: f32, align: f32) -> (f32, f32) {
+    let available = end - start;
+    let size = size.min(available);
+    let start = start + (available - size) * align;
+    (start, start + size)
+}
 
 /// Horizontal alignment element.
+///
+/// Gives its subject the minimum width it asks for, positioned within the
+/// available width.
 pub struct HAlign<S: Element> {
     subject: S,
     align: f32,
@@ -34,11 +45,20 @@ impl<S: Element> HAlign<S> {
         self.align = align.clamp(0.0, 1.0);
     }
 
-    fn prepare_bounds(&self, ctx: &Context) -> Rect {
-        // This would normally use ctx to get subject limits
-        let bounds = ctx.bounds;
-        // Simplified: just return bounds as-is
-        bounds
+    fn subject_bounds(&self, ctx: &Context) -> Rect
+    where
+        S: 'static,
+    {
+        let limits = self
+            .subject
+            .limits(&BasicContext::new(ctx.view, ctx.canvas));
+        let (left, right) =
+            align_range(ctx.bounds.left, ctx.bounds.right, limits.min.x, self.align);
+        Rect {
+            left,
+            right,
+            ..ctx.bounds
+        }
     }
 }
 
@@ -51,112 +71,19 @@ impl<S: Element + 'static> Element for HAlign<S> {
         }
     }
 
-    fn draw(&self, ctx: &Context) {
-        self.subject.draw(ctx);
+    fn stretch(&self) -> ViewStretch {
+        // Aligning only makes a difference with room to spare.
+        ViewStretch::new(1.0, self.subject.stretch().y)
     }
 
-    fn draw_overlay(&self, ctx: &Context) {
-        self.subject.draw_overlay(ctx);
-    }
-
-    fn layout(&mut self, ctx: &Context) {
-        self.subject.layout(ctx);
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        self.subject.hit_test(ctx, p, leaf, control)
-    }
-
-    fn wants_control(&self) -> bool {
-        self.subject.wants_control()
-    }
-
-    fn click(&mut self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.click(ctx, btn)
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.handle_click(ctx, btn)
-    }
-
-    fn drag(&mut self, ctx: &Context, btn: MouseButton) {
-        self.subject.drag(ctx, btn);
-    }
-
-    fn key(&mut self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.key(ctx, k)
-    }
-
-    fn text(&mut self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.text(ctx, info)
-    }
-
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        self.subject.cursor(ctx, p, status)
-    }
-
-    fn scroll(&mut self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.scroll(ctx, dir, p)
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
-        self.subject.handle_drag(ctx, btn);
-    }
-
-    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.handle_key(ctx, k)
-    }
-
-    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.handle_text(ctx, info)
-    }
-
-    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.handle_scroll(ctx, dir, p)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.subject.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.subject.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.subject.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.subject.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.subject.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.subject.focus()
-    }
-
-    fn focus_mut(&mut self) -> Option<&mut dyn Element> {
-        self.subject.focus_mut()
-    }
-
-    fn clear_focus(&self) {
-        self.subject.clear_focus();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    forward_to_subject!(bounds = Self::subject_bounds);
+    forward_to_subject_mut!(bounds = Self::subject_bounds);
 }
 
 /// Vertical alignment element.
+///
+/// Gives its subject the minimum height it asks for, positioned within the
+/// available height.
 pub struct VAlign<S: Element> {
     subject: S,
     align: f32,
@@ -182,6 +109,22 @@ impl<S: Element> VAlign<S> {
     pub fn set_align(&mut self, align: f32) {
         self.align = align.clamp(0.0, 1.0);
     }
+
+    fn subject_bounds(&self, ctx: &Context) -> Rect
+    where
+        S: 'static,
+    {
+        let limits = self
+            .subject
+            .limits(&BasicContext::new(ctx.view, ctx.canvas));
+        let (top, bottom) =
+            align_range(ctx.bounds.top, ctx.bounds.bottom, limits.min.y, self.align);
+        Rect {
+            top,
+            bottom,
+            ..ctx.bounds
+        }
+    }
 }
 
 impl<S: Element + 'static> Element for VAlign<S> {
@@ -193,109 +136,13 @@ impl<S: Element + 'static> Element for VAlign<S> {
         }
     }
 
-    fn draw(&self, ctx: &Context) {
-        self.subject.draw(ctx);
+    fn stretch(&self) -> ViewStretch {
+        // Aligning only makes a difference with room to spare.
+        ViewStretch::new(self.subject.stretch().x, 1.0)
     }
 
-    fn draw_overlay(&self, ctx: &Context) {
-        self.subject.draw_overlay(ctx);
-    }
-
-    fn layout(&mut self, ctx: &Context) {
-        self.subject.layout(ctx);
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        self.subject.hit_test(ctx, p, leaf, control)
-    }
-
-    fn wants_control(&self) -> bool {
-        self.subject.wants_control()
-    }
-
-    fn click(&mut self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.click(ctx, btn)
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
-        self.subject.handle_click(ctx, btn)
-    }
-
-    fn drag(&mut self, ctx: &Context, btn: MouseButton) {
-        self.subject.drag(ctx, btn);
-    }
-
-    fn key(&mut self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.key(ctx, k)
-    }
-
-    fn text(&mut self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.text(ctx, info)
-    }
-
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        self.subject.cursor(ctx, p, status)
-    }
-
-    fn scroll(&mut self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.scroll(ctx, dir, p)
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
-        self.subject.handle_drag(ctx, btn);
-    }
-
-    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.handle_key(ctx, k)
-    }
-
-    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.handle_text(ctx, info)
-    }
-
-    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.handle_scroll(ctx, dir, p)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.subject.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.subject.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.subject.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.subject.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.subject.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.subject.focus()
-    }
-
-    fn focus_mut(&mut self) -> Option<&mut dyn Element> {
-        self.subject.focus_mut()
-    }
-
-    fn clear_focus(&self) {
-        self.subject.clear_focus();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    forward_to_subject!(bounds = Self::subject_bounds);
+    forward_to_subject_mut!(bounds = Self::subject_bounds);
 }
 
 // Convenience functions

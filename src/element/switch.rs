@@ -6,7 +6,6 @@ use crate::support::color::Color;
 use crate::support::point::Point;
 use crate::support::theme::get_theme;
 use crate::view::{CursorTracking, MouseButton, MouseButtonKind};
-use std::any::Any;
 use std::sync::RwLock;
 
 /// Switch state.
@@ -203,23 +202,7 @@ impl Element for SlideSwitch {
         self.draw_thumb(ctx);
     }
 
-    fn hit_test(
-        &self,
-        ctx: &Context,
-        p: Point,
-        _leaf: bool,
-        _control: bool,
-    ) -> Option<&dyn Element> {
-        if ctx.bounds.contains(p) && self.enabled {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    fn wants_control(&self) -> bool {
-        self.enabled
-    }
+    enabled_control!(SwitchState::Disabled => SwitchState::Normal);
 
     fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
         if !self.enabled || btn.button != MouseButtonKind::Left {
@@ -270,28 +253,6 @@ impl Element for SlideSwitch {
         }
 
         true
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.enabled = state;
-        let mut switch_state = self.state.write().unwrap();
-        if !state {
-            *switch_state = SwitchState::Disabled;
-        } else if *switch_state == SwitchState::Disabled {
-            *switch_state = SwitchState::Normal;
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

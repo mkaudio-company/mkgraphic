@@ -19,6 +19,7 @@ pub mod math;
 pub mod payload;
 pub mod point;
 pub mod rect;
+pub(crate) mod text;
 pub mod theme;
 
 pub use canvas::Canvas;

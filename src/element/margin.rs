@@ -1,11 +1,10 @@
 //! Margin elements for adding spacing around children.
 
 use super::context::{BasicContext, Context};
-use super::{Element, FocusRequest, ViewLimits};
+use super::proxy::{forward_to_subject, forward_to_subject_mut};
+use super::{Element, ViewLimits};
 use crate::support::point::Point;
 use crate::support::rect::Rect;
-use crate::view::{CursorTracking, KeyInfo, MouseButton, TextInfo};
-use std::any::Any;
 
 /// Margin values for all four sides.
 #[derive(Debug, Clone, Copy, Default)]
@@ -127,7 +126,8 @@ impl<S: Element> MarginElement<S> {
         &mut self.subject
     }
 
-    fn adjust_bounds(&self, bounds: Rect) -> Rect {
+    fn subject_bounds(&self, ctx: &Context) -> Rect {
+        let bounds = ctx.bounds;
         Rect {
             left: bounds.left + self.margin.left,
             top: bounds.top + self.margin.top,
@@ -168,129 +168,8 @@ impl<S: Element + 'static> Element for MarginElement<S> {
         self.subject.stretch()
     }
 
-    fn draw(&self, ctx: &Context) {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.draw(&adjusted_ctx);
-    }
-
-    fn draw_overlay(&self, ctx: &Context) {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.draw_overlay(&adjusted_ctx);
-    }
-
-    fn layout(&mut self, ctx: &Context) {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.layout(&adjusted_ctx);
-    }
-
-    fn hit_test(&self, ctx: &Context, p: Point, leaf: bool, control: bool) -> Option<&dyn Element> {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        // Let the subject determine if it handles the point
-        // This allows popups/dropdowns that extend beyond bounds to receive hits
-        self.subject.hit_test(&adjusted_ctx, p, leaf, control)
-    }
-
-    fn wants_control(&self) -> bool {
-        self.subject.wants_control()
-    }
-
-    fn click(&mut self, ctx: &Context, btn: MouseButton) -> bool {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.click(&adjusted_ctx, btn)
-    }
-
-    fn handle_click(&self, ctx: &Context, btn: MouseButton) -> bool {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.handle_click(&adjusted_ctx, btn)
-    }
-
-    fn drag(&mut self, ctx: &Context, btn: MouseButton) {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.drag(&adjusted_ctx, btn);
-    }
-
-    fn handle_drag(&self, ctx: &Context, btn: MouseButton) {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.handle_drag(&adjusted_ctx, btn);
-    }
-
-    fn key(&mut self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.key(ctx, k)
-    }
-
-    fn handle_key(&self, ctx: &Context, k: KeyInfo) -> bool {
-        self.subject.handle_key(ctx, k)
-    }
-
-    fn text(&mut self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.text(ctx, info)
-    }
-
-    fn handle_text(&self, ctx: &Context, info: TextInfo) -> bool {
-        self.subject.handle_text(ctx, info)
-    }
-
-    fn cursor(&mut self, ctx: &Context, p: Point, status: CursorTracking) -> bool {
-        self.subject.cursor(ctx, p, status)
-    }
-
-    fn scroll(&mut self, ctx: &Context, dir: Point, p: Point) -> bool {
-        self.subject.scroll(ctx, dir, p)
-    }
-
-    fn handle_scroll(&self, ctx: &Context, dir: Point, p: Point) -> bool {
-        let adjusted_bounds = self.adjust_bounds(ctx.bounds);
-        let adjusted_ctx = ctx.with_bounds(adjusted_bounds);
-        self.subject.handle_scroll(&adjusted_ctx, dir, p)
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.subject.is_enabled()
-    }
-
-    fn enable(&mut self, state: bool) {
-        self.subject.enable(state);
-    }
-
-    fn wants_focus(&self) -> bool {
-        self.subject.wants_focus()
-    }
-
-    fn begin_focus(&mut self, req: FocusRequest) {
-        self.subject.begin_focus(req);
-    }
-
-    fn end_focus(&mut self) -> bool {
-        self.subject.end_focus()
-    }
-
-    fn focus(&self) -> Option<&dyn Element> {
-        self.subject.focus()
-    }
-
-    fn focus_mut(&mut self) -> Option<&mut dyn Element> {
-        self.subject.focus_mut()
-    }
-
-    fn clear_focus(&self) {
-        self.subject.clear_focus();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    forward_to_subject!(bounds = Self::subject_bounds);
+    forward_to_subject_mut!(bounds = Self::subject_bounds);
 }
 
 // Convenience functions
@@ -337,6 +216,7 @@ mod tests {
     use crate::element::ViewStretch;
     use crate::element::{composite::CompositeBase, share};
     use crate::support::canvas::Canvas;
+    use std::any::Any;
 
     struct NonStretchy;
     impl Element for NonStretchy {

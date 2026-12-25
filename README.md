@@ -117,7 +117,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mkgraphic = "0.3"
+mkgraphic = "0.5"
 ```
 
 ### Basic Example
@@ -306,8 +306,8 @@ Elements can receive keyboard focus through the focus system:
 | Platform | Backend | Status |
 |----------|---------|--------|
 | macOS | Cocoa/AppKit via objc2 | Working |
-| Windows | Win32 API | Basic |
-| Linux | X11 via x11rb | Basic |
+| Windows | Win32 API | Basic (window position, style and size limits are ignored) |
+| Linux | X11 via x11rb | Basic (no clipboard; window position, style and size limits are ignored) |
 
 ## Examples
 
@@ -384,6 +384,28 @@ produces `target/bundle/Elements Gallery.msi`. Generate the upgrade code once
 per app (e.g. `[guid]::NewGuid()` in PowerShell) and keep it constant across
 releases - it's what lets the MSI upgrade a previous install instead of
 conflicting with it.
+
+## Changelog
+
+### 0.5.0
+
+Fixed:
+- `halign`, `valign` and the functions built on them had no effect. They now give the element the minimum size it asks for, at the requested position.
+- `Grid` kept its first layout when it was resized, and did not pass on drags, keys, text and scrolling. Its children now need a `hit_test`, as those of tiles do.
+- Size, alignment and margin elements dropped some events or passed them on with the wrong bounds. They now forward everything, including stretch and span.
+- Room that a child of a tile can't take, as it is at its maximum size, goes to the other children.
+- Deleting in a `TextBox` with preset text that is not ASCII could remove all of it. Passwords can't be copied or cut any more.
+- `Canvas::arc`, rounded corners and oversized corner radii are drawn as circles. Inverted rectangles draw nothing. `restore` also restores the font.
+- macOS: windows honor `position`, `min_size` and `max_size`, sizes are those of the content, and the middle mouse button works. `Window::is_visible` tells the truth.
+
+Added:
+- `Canvas`: linear and radial gradients, `fill_rule`, `line_cap`, `line_join`. `text_align` is applied by `fill_text`.
+- `Composite::set_bounds`, `FontDatabase::system`, and the clipboard on Windows.
+
+Faster:
+- Shaped text, glyph outlines and font metrics are cached, and system fonts are loaded once.
+- Clip masks are reused, and left out where they make no difference.
+- Tiles and grids compute their layout once per event.
 
 ## License
 
